@@ -101,11 +101,10 @@ static cl::opt<bool> VerifyCoalescing(
 
 static cl::opt<unsigned> LateRematUpdateThreshold(
     "late-remat-update-threshold", cl::Hidden,
-    cl::desc("During rematerialization for a copy, if the def instruction has "
-             "many other copy uses to be rematerialized, delay the multiple "
-             "separate live interval update work and do them all at once after "
-             "all those rematerialization are done. It will save a lot of "
-             "repeated work. "),
+    cl::desc("Batch live interval updates after rematerialization when either "
+             "the number of remaining copy uses reaches this threshold, or "
+             "the interval has at least this many segments and another copy "
+             "use remains"),
     cl::init(100));
 
 static cl::opt<unsigned> LargeIntervalSizeThreshold(
@@ -1716,12 +1715,16 @@ bool RegisterCoalescer::reMaterializeDef(const CoalescerPair &CP,
   if (ToBeUpdated.count(SrcReg))
     return true;
 
-  unsigned NumCopyUses = 0;
-  for (MachineOperand &UseMO : MRI->use_nodbg_operands(SrcReg)) {
-    if (UseMO.getParent()->isCopyLike())
-      NumCopyUses++;
-  }
-  if (NumCopyUses < LateRematUpdateThreshold) {
+  // Rebuilding a fragmented interval is expensive even when only a few more
+  // copies can be rematerialized. Share the update with the next copy.
+  unsigned CopyThreshold = LateRematUpdateThreshold;
+  if (SrcInt.size() >= CopyThreshold)
+    CopyThreshold = std::min(CopyThreshold, 1u);
+  auto Uses = MRI->use_nodbg_operands(SrcReg);
+  if (!hasNItemsOrMore(Uses.begin(), Uses.end(), CopyThreshold,
+                       [](const MachineOperand &MO) {
+                         return MO.getParent()->isCopyLike();
+                       })) {
     // The source interval can become smaller because we removed a use.
     shrinkToUses(&SrcInt, &DeadDefs);
     if (!DeadDefs.empty())
