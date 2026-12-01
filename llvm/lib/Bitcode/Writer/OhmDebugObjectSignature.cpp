@@ -4,6 +4,7 @@
 
 #include "llvm/Bitcode/OhmDebugObjectSignature.h"
 #include "DebugObjectSourceMap.h"
+#include "OhmCallerLocationProof.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/JSON.h"
@@ -37,9 +38,12 @@ std::optional<DebugObjectSourceMap> inverseMap(StringRef Input,
   const auto *Map = M->getAsObject();
   const auto *Record = P->getAsObject();
   if (!Map || !Record || Map->getInteger("version") != 1 ||
-      Record->getInteger("version") != 1 || !Map->getArray("files") ||
-      !Record->getArray("files"))
+      !Map->getArray("files") || !Record->getArray("files"))
     return std::nullopt;
+  auto Version = Record->getInteger("version");
+  if (Version != 1 && Version != 2)
+    return std::nullopt;
+  bool Explicit = Version == 2;
   auto Digest = Record->getString("map_sha256");
   if (!Digest ||
       *Digest != toHex(SHA256::hash(arrayRefFromStringRef(Input)), true))
@@ -67,10 +71,12 @@ std::optional<DebugObjectSourceMap> inverseMap(StringRef Input,
       return std::nullopt;
     auto &F = Result.Files.at(*K);
     const auto &P = *Verified->second;
-    auto OldCount = P.getInteger("ordered_byte_identical_old_lines");
+    auto OldCount = P.getInteger(
+        Explicit ? "old_lines" : "ordered_byte_identical_old_lines");
     auto NewCount = P.getInteger("new_lines");
-    if (!OldCount || !NewCount || *OldCount < 1 || *NewCount < *OldCount ||
-        *NewCount > 16000000)
+    if (!OldCount || !NewCount || *OldCount < 1 || *OldCount > 16000000 ||
+        *NewCount < 1 || *NewCount > 16000000 ||
+        (!Explicit && *NewCount < *OldCount))
       return std::nullopt;
     std::vector<unsigned> Forward(*OldCount + 1);
     for (const auto &Line : *O->getArray("lines")) {
@@ -86,6 +92,8 @@ std::optional<DebugObjectSourceMap> inverseMap(StringRef Input,
     F.Lines.resize(*NewCount + 1);
     unsigned Last = 0;
     for (unsigned Old = 1; Old < Forward.size(); ++Old) {
+      if (Explicit && !Forward[Old])
+        continue;
       unsigned New = Forward[Old] ? Forward[Old] : Old;
       if (New <= Last)
         return std::nullopt;
@@ -132,19 +140,42 @@ extern "C" int ohm_bc_save_v1(LLVMModuleRef Ref, char **Data, size_t *Length) {
   return 1;
 }
 
-extern "C" int ohm_bc_match_v1(LLVMModuleRef Ref, const char *Origin,
-                               size_t OriginLength, const char *Mapping,
-                               size_t MappingLength, const char *Proof,
-                               size_t ProofLength) {
+extern "C" int ohm_bc_match_relocatable_v1(
+    LLVMModuleRef Ref, const char *Origin, size_t OriginLength,
+    const char *Mapping, size_t MappingLength, const char *Proof,
+    size_t ProofLength, OhmCheckRuntimeLocations Check, void *Context) {
   if (!Ref || !Origin || !OriginLength || !Mapping || !Proof)
     return 0;
   auto Map = inverseMap({Mapping, MappingLength}, {Proof, ProofLength});
   if (!Map)
     return 0;
+  bool Runtime = false;
+  if (Check) {
+    json::Array Changes;
+    if (ohm_location::prepare(*unwrap(Ref), *Map, Changes)) {
+      std::string Proposed;
+      raw_string_ostream(Proposed) << json::Value(std::move(Changes));
+      Runtime = Check(Context, Proposed.data(), Proposed.size()) == 1;
+    }
+    if (!Runtime) {
+      Map->CallerTails.clear();
+      Map->CallerInitializers.clear();
+    }
+  }
   SmallVector<char, 0> Bytes;
-  return writeDebugObjectBitcode(*unwrap(Ref), Bytes, &*Map) &&
-         StringRef(Origin, OriginLength) ==
-             StringRef(Bytes.data(), Bytes.size());
+  if (!writeDebugObjectBitcode(*unwrap(Ref), Bytes, &*Map) ||
+      StringRef(Origin, OriginLength) != StringRef(Bytes.data(), Bytes.size()))
+    return 0;
+  return Runtime ? 2 : 1;
+}
+
+extern "C" int ohm_bc_match_v1(LLVMModuleRef Ref, const char *Origin,
+                               size_t OriginLength, const char *Mapping,
+                               size_t MappingLength, const char *Proof,
+                               size_t ProofLength) {
+  return ohm_bc_match_relocatable_v1(Ref, Origin, OriginLength, Mapping,
+                                     MappingLength, Proof, ProofLength,
+                                     nullptr, nullptr);
 }
 extern "C" void ohm_bc_free_v1(void *P) { std::free(P); }
 
