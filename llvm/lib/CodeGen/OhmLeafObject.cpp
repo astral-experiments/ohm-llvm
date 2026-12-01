@@ -29,12 +29,14 @@
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/OhmOptimizerState.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/Object/ELF.h"
 #include "llvm/Support/BLAKE3.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
+using namespace llvm::PatternMatch;
 
 namespace {
 
@@ -57,7 +59,7 @@ Digest binding(StringRef Proof, StringRef Object) {
 }
 
 // Keep narrow ranges and signed/wrapping ranges intact. Rounding from
-// [0, 974) to [0, 976) lets consecutive enum additions share a bound.
+// [0, 974) to [0, 1024) lets consecutive enum additions share a bound.
 bool isLargeTag(const APInt &Lower, const APInt &Upper) {
   return Upper.getBitWidth() == 16 && Lower.isZero() && Upper.ugt(256) &&
          Upper.isNonNegative();
@@ -176,10 +178,16 @@ bool canProjectArgument(Argument &A, Attribute Tag) {
 // MemSDNode::refineRanges drops differing metadata when merging loads.
 // Preserve pointer equality relationships with other ranges, including
 // ranges DAGCombiner can synthesize when narrowing a wider load to i16.
-bool canProjectLoadsIn(const Function &F, uint16_t Upper, uint16_t Rounded) {
+bool canProjectLoadsIn(const Function &F, uint16_t Upper, uint16_t Rounded,
+                       const LoadInst *EarlyLoad = nullptr) {
   bool Found = false;
   for (const auto &BB : F)
     for (const auto &I : BB) {
+      // Before inlining, a second load can merge with the tag and expose
+      // its precise range to comparisons outside the bitset lookup.
+      if (EarlyLoad && &I != EarlyLoad && isa<LoadInst>(I) &&
+          I.getType() == EarlyLoad->getType())
+        return false;
       const MDNode *MD = I.getMetadata(LLVMContext::MD_range);
       if (!MD)
         continue;
@@ -249,6 +257,73 @@ bool hasTagRange(const MDNode *MD, uint16_t Upper) {
          High->getZExtValue() == Upper;
 }
 
+// Align enum ranges to the width of the word containing a selected bit.
+constexpr unsigned WordBits = 64;
+
+// Separate quotient and remainder intervals cannot describe correlations
+// between them. For example, (x / 64) * 64 + x % 64 can recover the tag.
+// Require one live consumer of each result. Ignore bounds checks proved
+// true for both ranges, including a panic call on their unreachable edge.
+Value *bitsetUse(Value &V, unsigned Limit) {
+  auto IsBound = [&](Value *U) {
+    auto *Cmp = dyn_cast<ICmpInst>(U);
+    return Cmp && Cmp->getPredicate() == ICmpInst::ICMP_ULT &&
+           Cmp->getOperand(0) == &V &&
+           match(Cmp->getOperand(1), m_SpecificInt(Limit));
+  };
+  if (V.isUsedByMetadata())
+    return nullptr;
+  Value *Only = nullptr;
+  for (User *U : V.users()) {
+    if (IsBound(U))
+      continue;
+    if (auto *Call = dyn_cast<CallInst>(U); Call && Call->doesNotReturn()) {
+      auto *BB = Call->getParent();
+      auto *Pred = BB->getSinglePredecessor();
+      auto *Br = Pred ? dyn_cast<CondBrInst>(Pred->getTerminator()) : nullptr;
+      if (Br && Br->getSuccessor(1) == BB && IsBound(Br->getCondition()))
+        continue;
+    }
+    if (Only)
+      return nullptr;
+    Only = U;
+  }
+  return Only;
+}
+
+// The word index may only select a load from an opaque bitset. The bit
+// position may only select a one-hot mask applied to that same load.
+bool isBitsetLookup(BinaryOperator &Index, BinaryOperator &Bit,
+                    unsigned Words) {
+  auto Next = [](Value *V) -> Value * {
+    return V && V->hasOneUse() && !V->isUsedByMetadata() ? *V->user_begin()
+                                                         : nullptr;
+  };
+  auto *Ptr = dyn_cast_if_present<GetElementPtrInst>(bitsetUse(Index, Words));
+  if (!Ptr || Ptr->getNumIndices() != 1 ||
+      !Ptr->getSourceElementType()->isIntegerTy(WordBits) ||
+      !isa<Argument>(Ptr->getPointerOperand()))
+    return false;
+  auto *Word = dyn_cast_if_present<LoadInst>(Next(Ptr));
+  if (!Word || !Word->isSimple() || !Word->getType()->isIntegerTy(WordBits))
+    return false;
+  Value *Pos = bitsetUse(Bit, WordBits);
+  if (Pos && match(Pos, m_And(m_Specific(&Bit), m_SpecificInt(WordBits - 1))))
+    Pos = Next(Pos);
+  if (!isa_and_nonnull<ZExtInst>(Pos) || !Pos->getType()->isIntegerTy(WordBits))
+    return false;
+  Value *Mask = Next(Pos);
+  if (!Mask || !match(Mask, m_Shl(m_One(), m_Specific(Pos))))
+    return false;
+  Value *Test = Next(Mask);
+  if (!Test || Next(Word) != Test ||
+      !match(Test, m_c_And(m_Specific(Word), m_Specific(Mask))))
+    return false;
+  auto *Cmp = dyn_cast_if_present<ICmpInst>(Next(Test));
+  return Cmp && Cmp->isEquality() && Cmp->getOperand(0) == Test &&
+         match(Cmp->getOperand(1), m_Zero());
+}
+
 // Before inlining, a bitset lookup can pass the tag through local calls.
 // Follow only unique, direct transfers. No alias, second caller, operand
 // bundle or other use of the argument may observe the precise range.
@@ -258,7 +333,7 @@ bool canProjectEarlyLoad(Instruction &I, Attribute Tag, unsigned Upper,
   auto *L = dyn_cast<LoadInst>(&I);
   if (!L || !L->isSimple() || !L->getType()->isIntegerTy(16) ||
       !L->getMetadata(LLVMContext::MD_noundef) ||
-      !canProjectLoadsIn(*L->getFunction(), Upper, Rounded))
+      !canProjectLoadsIn(*L->getFunction(), Upper, Rounded, L))
     return false;
 
   Value *V = L;
@@ -292,10 +367,10 @@ bool canProjectEarlyLoad(Instruction &I, Attribute Tag, unsigned Upper,
   // as well: marginal intervals alone do not prove optimizer equivalence.
   if (V->isUsedByMetadata() || !V->hasNUses(2))
     return false;
-  uint64_t Divisor = 0, Modulus = 0;
+  BinaryOperator *Index = nullptr, *Bit = nullptr;
   for (User *U : V->users()) {
     if (auto *Ext = dyn_cast<ZExtInst>(U)) {
-      if (!Ext->getType()->isIntegerTy(64) || !Ext->hasOneUse() ||
+      if (!Ext->getType()->isIntegerTy(WordBits) || !Ext->hasOneUse() ||
           Ext->isUsedByMetadata())
         return false;
       auto *Op = dyn_cast<BinaryOperator>(*Ext->user_begin());
@@ -303,21 +378,21 @@ bool canProjectEarlyLoad(Instruction &I, Attribute Tag, unsigned Upper,
           Op->getOperand(0) != Ext)
         return false;
       auto *K = dyn_cast<ConstantInt>(Op->getOperand(1));
-      if (!K)
+      if (!K || !K->equalsInt(WordBits))
         return false;
-      Divisor = K->getZExtValue();
+      Index = Op;
     } else {
       auto *Op = dyn_cast<BinaryOperator>(U);
       if (!Op || Op->getOpcode() != Instruction::URem || Op->getOperand(0) != V)
         return false;
       auto *K = dyn_cast<ConstantInt>(Op->getOperand(1));
-      if (!K)
+      if (!K || !K->equalsInt(WordBits))
         return false;
-      Modulus = K->getZExtValue();
+      Bit = Op;
     }
   }
-  return Divisor == Modulus && isPowerOf2_64(Divisor) && Divisor <= Upper &&
-         (Upper - 1) / Divisor == (Rounded - 1) / Divisor;
+  return Index && Bit && (Upper - 1) / WordBits == (Rounded - 1) / WordBits &&
+         isBitsetLookup(*Index, *Bit, Rounded / WordBits);
 }
 
 // Replacing a load range leaves its uniqued tuple in the context. The
@@ -333,7 +408,7 @@ bool hashEarlyModule(Module &M, unsigned Rounded, bool HasLoads, Digest &Out) {
   if (HasLoads) {
     Ranges = M.getOrInsertNamedMetadata(Name);
     MDBuilder B(M.getContext());
-    for (unsigned N = Rounded - 15; N <= Rounded; ++N)
+    for (unsigned N = Rounded - WordBits + 1; N <= Rounded; ++N)
       Ranges->addOperand(B.createRange(APInt(16, 0), APInt(16, N)));
   }
   auto Erase = scope_exit([&] {
@@ -576,7 +651,7 @@ static std::string prepareLeaf(Module &M, StringRef Configuration, bool Early) {
 
   const auto &Range = Tag.getValueAsConstantRange();
   uint16_t Upper = Range.getUpper().getZExtValue();
-  APInt Rounded(16, alignTo(Upper, 16));
+  APInt Rounded(16, alignTo(Upper, WordBits));
 
   // Check the uses of the original declarations before adjusting them.
   // One declaration can supply the argument to another in the same group.
