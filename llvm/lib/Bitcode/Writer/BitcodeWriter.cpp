@@ -12,6 +12,11 @@
 
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "ValueEnumerator.h"
+#include "DwarfLineCertificate.h"
+#include "llvm/Bitcode/ClosedModuleHash.h"
+#include "llvm/Bitcode/DwarfLineCertificate.h"
+#include "llvm/IR/ClosedOptimizerContext.h"
+#include "llvm/Support/BLAKE3.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -118,6 +123,12 @@ static cl::opt<bool> PreserveBitcodeUseListOrder(
     "preserve-bc-uselistorder", cl::Hidden, cl::init(true),
     cl::desc("Preserve use-list order when writing LLVM bitcode."));
 
+static bool preserveUseListOrder(bool Requested) {
+  return PreserveBitcodeUseListOrder.getNumOccurrences()
+             ? PreserveBitcodeUseListOrder.getValue()
+             : Requested;
+}
+
 namespace llvm {
 extern FunctionSummary::ForceSummaryHotnessType ForceSummaryEdgesCold;
 }
@@ -216,11 +227,10 @@ public:
   ModuleBitcodeWriterBase(const Module &M, StringTableBuilder &StrtabBuilder,
                           BitstreamWriter &Stream,
                           bool ShouldPreserveUseListOrder,
-                          const ModuleSummaryIndex *Index)
+                          const ModuleSummaryIndex *Index,
+                          MachineUseState *Uses = nullptr)
       : BitcodeWriterBase(Stream, StrtabBuilder), M(M),
-        VE(M, PreserveBitcodeUseListOrder.getNumOccurrences()
-                  ? PreserveBitcodeUseListOrder
-                  : ShouldPreserveUseListOrder),
+        VE(M, preserveUseListOrder(ShouldPreserveUseListOrder), Uses),
         Index(Index) {
     // Assign ValueIds to any callee values in the index that came from
     // indirect call profiles and were recorded as a GUID not a Value*
@@ -295,6 +305,7 @@ private:
 
 /// Class to manage the bitcode writing for a module.
 class ModuleBitcodeWriter : public ModuleBitcodeWriterBase {
+  DwarfLineCertificate *LineCertificate;
   /// True if a module hash record should be written.
   bool GenerateHash;
 
@@ -314,11 +325,14 @@ public:
                       BitstreamWriter &Stream, bool ShouldPreserveUseListOrder,
                       const ModuleSummaryIndex *Index, bool GenerateHash,
                       ModuleHash *ModHash = nullptr,
-                      DebugObjectSourceMap *SourceMap = nullptr)
+                      DebugObjectSourceMap *SourceMap = nullptr,
+                      MachineUseState *Uses = nullptr,
+                      DwarfLineCertificate *LineCertificate = nullptr)
       : ModuleBitcodeWriterBase(M, StrtabBuilder, Stream,
-                                ShouldPreserveUseListOrder, Index),
-        GenerateHash(GenerateHash), ModHash(ModHash),
+                                ShouldPreserveUseListOrder, Index, Uses),
+        LineCertificate(LineCertificate), GenerateHash(GenerateHash), ModHash(ModHash),
         BitcodeStartBit(Stream.GetCurrentBitNo()) {
+    assert(!(SourceMap && LineCertificate));
     VE.setSourceMap(SourceMap);
   }
 
@@ -1911,7 +1925,8 @@ void ModuleBitcodeWriter::writeDILocation(const DILocation *N,
     Abbrev = createDILocationAbbrev();
 
   Record.push_back(N->isDistinct());
-  Record.push_back(VE.debugLine(N, N->getLine()));
+  Record.push_back(LineCertificate ? LineCertificate->line(N->getFile(), N->getLine())
+                                   : VE.debugLine(N, N->getLine()));
   Record.push_back(N->getColumn());
   Record.push_back(VE.getMetadataID(N->getScope()));
   Record.push_back(VE.getMetadataOrNullID(N->getInlinedAt()));
@@ -2177,6 +2192,8 @@ void ModuleBitcodeWriter::writeDISubroutineType(
 void ModuleBitcodeWriter::writeDIFile(const DIFile *N,
                                       SmallVectorImpl<uint64_t> &Record,
                                       unsigned Abbrev) {
+  if (LineCertificate)
+    LineCertificate->file(N);
   Record.push_back(N->isDistinct());
   Record.push_back(VE.getMetadataOrNullID(N->getRawFilename()));
   Record.push_back(VE.getMetadataOrNullID(N->getRawDirectory()));
@@ -2247,9 +2264,11 @@ void ModuleBitcodeWriter::writeDISubprogram(const DISubprogram *N,
   Record.push_back(VE.getMetadataOrNullID(N->getRawName()));
   Record.push_back(VE.getMetadataOrNullID(N->getRawLinkageName()));
   Record.push_back(VE.getMetadataOrNullID(N->getFile()));
-  Record.push_back(VE.debugLine(N, N->getLine()));
+  Record.push_back(LineCertificate ? LineCertificate->line(N->getFile(), N->getLine())
+                                   : VE.debugLine(N, N->getLine()));
   Record.push_back(VE.getMetadataOrNullID(N->getType()));
-  Record.push_back(VE.debugLine(N, N->getScopeLine()));
+  Record.push_back(LineCertificate ? LineCertificate->line(N->getFile(), N->getScopeLine())
+                                   : VE.debugLine(N, N->getScopeLine()));
   Record.push_back(VE.getMetadataOrNullID(N->getContainingType()));
   Record.push_back(N->getSPFlags());
   Record.push_back(N->getVirtualIndex());
@@ -2274,7 +2293,8 @@ void ModuleBitcodeWriter::writeDILexicalBlock(const DILexicalBlock *N,
   Record.push_back(N->isDistinct());
   Record.push_back(VE.getMetadataOrNullID(N->getScope()));
   Record.push_back(VE.getMetadataOrNullID(N->getFile()));
-  Record.push_back(VE.debugLine(N, N->getLine()));
+  Record.push_back(LineCertificate ? LineCertificate->line(N->getFile(), N->getLine())
+                                   : VE.debugLine(N, N->getLine()));
   Record.push_back(N->getColumn());
 
   Stream.EmitRecord(bitc::METADATA_LEXICAL_BLOCK, Record, Abbrev);
@@ -2593,8 +2613,13 @@ void ModuleBitcodeWriter::writeMetadataStrings(
   Record.push_back(Blob.size());
 
   // Add the strings to the blob.
-  for (const Metadata *MD : Strings)
-    Blob.append(VE.debugString(cast<MDString>(MD)));
+  for (const Metadata *MD : Strings) {
+    auto *Str = cast<MDString>(MD);
+    if (LineCertificate && LineCertificate->mask(Str))
+      Blob.append(Str->getLength(), 0);
+    else
+      Blob.append(VE.debugString(Str));
+  }
 
   // Emit the final record.
   Stream.EmitRecordWithBlob(createMetadataStringsAbbrev(), Record, Blob);
@@ -3865,7 +3890,8 @@ void ModuleBitcodeWriter::writeFunction(
           // Just repeat the same debug loc as last time.
           Stream.EmitRecord(bitc::FUNC_CODE_DEBUG_LOC_AGAIN, Vals);
         } else {
-          Vals.push_back(VE.debugLine(DL, DL->getLine()));
+          Vals.push_back(LineCertificate ? LineCertificate->line(DL->getFile(), DL->getLine())
+                                     : VE.debugLine(DL, DL->getLine()));
           Vals.push_back(DL->getColumn());
           Vals.push_back(VE.getMetadataOrNullID(DL->getScope()));
           Vals.push_back(VE.getMetadataOrNullID(DL->getInlinedAt()));
@@ -5704,7 +5730,8 @@ void BitcodeWriter::writeModuleImpl(const Module &M,
                                     bool ShouldPreserveUseListOrder,
                                     const ModuleSummaryIndex *Index,
                                     bool GenerateHash, ModuleHash *ModHash,
-                                    DebugObjectSourceMap *SourceMap) {
+                                    DebugObjectSourceMap *SourceMap,
+                                    MachineUseState *Uses) {
   assert(!WroteStrtab);
 
   // The Mods vector is used by irsymtab::build, which requires non-const
@@ -5716,26 +5743,98 @@ void BitcodeWriter::writeModuleImpl(const Module &M,
 
   ModuleBitcodeWriter ModuleWriter(M, StrtabBuilder, *Stream,
                                    ShouldPreserveUseListOrder, Index,
-                                   GenerateHash, ModHash, SourceMap);
-  ModuleWriter.write();
+                                   GenerateHash, ModHash, SourceMap, Uses);
+  if (!Uses || Uses->Complete)
+    ModuleWriter.write();
 }
 
 bool llvm::writeDebugObjectBitcode(const Module &M,
                                    SmallVectorImpl<char> &Buffer,
-                                   DebugObjectSourceMap *Map) {
+                                   DebugObjectSourceMap *Map,
+                                   bool AllowMachineOnlyUses) {
   // Use-list ordering can affect machine-code generation. If the process
   // explicitly forbids writing it, this compilation cannot supply a key.
   if (!M.isMaterialized() || !M.getTargetTriple().isOSBinFormatELF() ||
-      (PreserveBitcodeUseListOrder.getNumOccurrences() &&
-       !PreserveBitcodeUseListOrder))
+      !preserveUseListOrder(true))
     return false;
   if (Map)
     Map->prepare();
   BitcodeWriter Writer(Buffer);
-  Writer.writeModuleImpl(M, true, nullptr, false, nullptr, Map);
+  MachineUseState Uses;
+  Uses.OptimizerInput = !AllowMachineOnlyUses;
+  Writer.writeModuleImpl(M, true, nullptr, false, nullptr, Map, &Uses);
   Writer.writeSymtab();
   Writer.writeStrtab();
-  return !Map || Map->Valid;
+  if (!Uses.Complete || (Map && !Map->Valid))
+    return false;
+  if (!Uses.Leaves.empty() || !Uses.MetadataUses.empty()) {
+    if (Uses.OptimizerInput && !Uses.MetadataUses.empty())
+      return false;
+    // Only the private cache signature observes this top-level block.
+    // Ordinary bitcode readers skip unknown blocks.
+    constexpr unsigned CheckedMachineUsesBlock = 0x4f484d;
+    Writer.Stream->EnterSubblock(CheckedMachineUsesBlock, 3);
+    if (!Uses.Leaves.empty())
+      Writer.Stream->EmitRecord(1, Uses.Leaves);
+    for (const auto &Order : Uses.MetadataUses)
+      Writer.Stream->EmitRecord(2, Order);
+    Writer.Stream->ExitBlock();
+  }
+  return true;
+}
+
+bool llvm::writeClosedOptimizerInput(const Module &M,
+                                     SmallVectorImpl<char> &Buffer) {
+  return writeDebugObjectBitcode(M, Buffer, nullptr,
+                                 /*AllowMachineOnlyUses=*/false);
+}
+
+bool llvm::getClosedModuleHashV1(const Module &M,
+                                 std::array<uint8_t, 32> &Digest) {
+  std::array<uint8_t, 32> Context;
+  if (!preserveUseListOrder(true) || !getClosedOptimizerContextV1(M, Context))
+    return false;
+
+  // A bitcode reader receives the module identifier from its caller.
+  BLAKE3 Hash;
+  Hash.update(arrayRefFromStringRef("llvm-closed-module-v1"));
+  Hash.update(Context);
+  Hash.update(BLAKE3::hash<32>(arrayRefFromStringRef(M.getModuleIdentifier())));
+  SmallVector<char, 0> Bytes;
+  raw_svector_ostream OS(Bytes);
+  WriteBitcodeToFile(M, OS, /*ShouldPreserveUseListOrder=*/true);
+  Hash.update(arrayRefFromStringRef(OS.str()));
+  Digest = Hash.final();
+  return true;
+}
+
+bool llvm::writeClosedDwarfLineCertificateV1(const Module &M, raw_ostream &Out) {
+  if (!M.isMaterialized() || !M.getTargetTriple().isOSBinFormatELF() ||
+      !preserveUseListOrder(true))
+    return false;
+  DwarfLineCertificate Certificate;
+  if (!Certificate.prepare(M))
+    return false;
+  std::array<uint8_t, 32> Context;
+  if (!getClosedOptimizerContextV1(M, Context))
+    return false;
+
+  SmallString<0> Bytes;
+  {
+    raw_svector_ostream Buffer(Bytes);
+    BitcodeWriter Writer(Buffer);
+    Writer.Mods.push_back(const_cast<Module *>(&M));
+    ModuleBitcodeWriter ModuleWriter(M, Writer.StrtabBuilder, *Writer.Stream,
+                                     /*ShouldPreserveUseListOrder=*/true, nullptr,
+                                     /*GenerateHash=*/false, nullptr,
+                                     /*SourceMap=*/nullptr, /*Uses=*/nullptr,
+                                     &Certificate);
+    ModuleWriter.write();
+    Writer.writeSymtab();
+    Writer.writeStrtab();
+  }
+  Bytes.append(StringRef(reinterpret_cast<const char *>(Context.data()), Context.size()));
+  return Certificate.write(Bytes, M.getModuleIdentifier(), Out);
 }
 
 void BitcodeWriter::writeIndex(
