@@ -41,9 +41,9 @@ std::optional<DebugObjectSourceMap> inverseMap(StringRef Input,
       !Map->getArray("files") || !Record->getArray("files"))
     return std::nullopt;
   auto Version = Record->getInteger("version");
-  if (Version != 1 && Version != 2)
+  if (Version != 1 && Version != 2 && Version != 3)
     return std::nullopt;
-  bool Explicit = Version == 2;
+  bool Explicit = Version != 1;
   auto Digest = Record->getString("map_sha256");
   if (!Digest ||
       *Digest != toHex(SHA256::hash(arrayRefFromStringRef(Input)), true))
@@ -107,6 +107,12 @@ std::optional<DebugObjectSourceMap> inverseMap(StringRef Input,
     for (const auto &[Name, Size] : {std::pair<StringRef, size_t>{"md5", 32},
                                      {"sha1", 40},
                                      {"sha256", 64}}) {
+      // Version 3 can carry an imported file's recorded MD5 alone.
+      // Missing algorithms supply no checksum substitution. Keep malformed
+      // values and one-sided omissions invalid.
+      if (Version == 3 && Name != "md5" && !OldSource->get(Name) &&
+          !NewSource->get(Name))
+        continue;
       auto Old = OldSource->getString(Name), New = NewSource->getString(Name);
       if (!Old || !New || Old->size() != Size || New->size() != Size ||
           !llvm::all_of(*Old, isHexDigit) || !llvm::all_of(*New, isHexDigit))
@@ -163,8 +169,16 @@ extern "C" int ohm_bc_match_relocatable_v1(
     }
   }
   SmallVector<char, 0> Bytes;
-  if (!writeDebugObjectBitcode(*unwrap(Ref), Bytes, &*Map) ||
-      StringRef(Origin, OriginLength) != StringRef(Bytes.data(), Bytes.size()))
+  const Module &M = *unwrap(Ref);
+  // A runtime location can move in one file while an imported file changes
+  // its checksum alone. The caller already checked the native DWARF4 rewrite.
+  if (Runtime && M.getDwarfVersion() == 4 && !M.getCodeViewFlag())
+    Map->Dwarf4Origin = StringRef(Origin, OriginLength);
+  if (!writeDebugObjectBitcode(M, Bytes, &*Map))
+    return 0;
+  StringRef Written(Bytes.data(), Bytes.size());
+  if (StringRef(Origin, OriginLength) != Written &&
+      !Map->matchesWithDwarf4Checksums(M, Written))
     return 0;
   return Runtime ? 2 : 1;
 }
