@@ -29,12 +29,16 @@ class Module;
 class raw_ostream;
 
 struct DebugObjectSourceMap;
+struct MachineUseState;
 
 class BitcodeWriter {
   friend bool writeDebugObjectBitcode(const Module &, SmallVectorImpl<char> &,
-                                      DebugObjectSourceMap *);
+                                      DebugObjectSourceMap *, bool);
   void writeModuleImpl(const Module &, bool, const ModuleSummaryIndex *, bool,
-                       ModuleHash *, DebugObjectSourceMap *);
+                       ModuleHash *, DebugObjectSourceMap *,
+                       MachineUseState *Uses = nullptr);
+
+  friend bool writeClosedDwarfLineCertificateV1(const Module &, raw_ostream &);
 
   std::unique_ptr<BitstreamWriter> Stream;
 
@@ -141,6 +145,12 @@ LLVM_ABI void WriteBitcodeToFile(const Module &M, raw_ostream &Out,
                                  const ModuleSummaryIndex *Index = nullptr,
                                  bool GenerateHash = false,
                                  ModuleHash *ModHash = nullptr);
+
+/// Serialize an optimizer input with complete use-list ordering. An unused
+/// literal slice constant may be represented by a private leaf record. Other
+/// users outside ordinary bitcode require normal optimization.
+LLVM_ABI bool writeClosedOptimizerInput(const Module &M,
+                                        SmallVectorImpl<char> &Buffer);
 
 /// Write the specified thin link bitcode file (i.e., the minimized bitcode
 /// file) to the given raw output stream, where it will be written in a new
