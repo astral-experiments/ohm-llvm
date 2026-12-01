@@ -355,6 +355,8 @@ PipelineTuningOptions::PipelineTuningOptions() {
   CallGraphProfile = true;
   UnifiedLTO = false;
   MergeFunctions = EnableMergeFunctions;
+  MergeRustFunctions =
+      EnableMergeFunctions.getNumOccurrences() == 0 || EnableMergeFunctions;
   InlinerThreshold = -1;
   EagerlyInvalidateAnalyses = EnableEagerlyInvalidateAnalyses;
   DevirtualizeSpeculatively = EnableDevirtualizeSpeculatively;
@@ -1015,6 +1017,23 @@ MergeIdenticalRustFunctionsPass::run(Module &M, ModuleAnalysisManager &AM) {
   return MergeFunctionsPass().run(M, AM);
 }
 
+PreservedAnalyses
+EliminateDeadSharedArgumentsPass::run(Module &M, ModuleAnalysisManager &AM) {
+  if (!isRustModule(M))
+    return PreservedAnalyses::all();
+
+  // Late scalar optimizations can delete the last indirect call in a
+  // shared body. Its thunks would still take the address of each target.
+  for (Function &F : M)
+    if (F.hasLocalLinkage() &&
+        F.getName().ends_with(GlobalMergeFunc::MergingInstanceSuffix) &&
+        any_of(F.args(), [](const Argument &Arg) {
+          return Arg.getType()->isPointerTy() && Arg.use_empty();
+        }))
+      return DeadArgumentEliminationPass().run(M, AM);
+  return PreservedAnalyses::all();
+}
+
 PreservedAnalyses MergeRepeatedCallsPass::run(Module &M,
                                               ModuleAnalysisManager &AM) {
   if (!isRustModule(M))
@@ -1226,7 +1245,7 @@ PassBuilder::buildInlinerPipelineImpl(OptimizationLevel Level,
   // CGSCC walk.
   auto Simplify = buildFunctionSimplificationPipeline(Level, Phase);
   if (DeferLocal) {
-    bool Share = supportsCallSharing(TM);
+    bool Share = PTO.MergeRustFunctions && supportsCallSharing(TM);
     LocalFunctionSimplification Local(std::move(Simplify), Share);
     if (Share)
       MIWP.addLateModulePass(MergeRepeatedCallsPass());
@@ -1359,12 +1378,19 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
     // libraries and other oracles.
     MPM.addPass(InferFunctionAttrsPass());
     MPM.addPass(CoroEarlyPass());
-    // Expose the operations behind small wrappers before simplification.
-    if (deferLocalSimplification(Level, Phase) && supportsCallSharing(TM))
-      MPM.addPass(InlineSmallRustFunctionsPass());
-
     FunctionPassManager EarlyFPM;
-    EarlyFPM.addPass(EntryExitInstrumenterPass(/*PostInlining=*/false));
+    EntryExitInstrumenterPass Instrument(/*PostInlining=*/false);
+    // Expose small wrappers after inserting their instrumentation and before
+    // simplification.
+    if (deferLocalSimplification(Level, Phase) && supportsCallSharing(TM) &&
+        PipelineEarlySimplificationEPCallbacks.empty() &&
+        PTO.InlinerThreshold == -1 && !hasInlineThresholdOverride()) {
+      MPM.addPass(createModuleToFunctionPassAdaptor(std::move(Instrument)));
+      MPM.addPass(InlineSmallRustFunctionsPass());
+    } else {
+      EarlyFPM.addPass(std::move(Instrument));
+    }
+
     // Lower llvm.expect to metadata before attempting transforms.
     // Compare/branch metadata may alter the behavior of passes like
     // SimplifyCFG.
@@ -1422,7 +1448,8 @@ PassBuilder::buildModuleSimplificationPipeline(OptimizationLevel Level,
       IPSCCPPass(IPSCCPOptions(/*AllowFuncSpec=*/!isLTOPreLink(Phase))));
 
   // Preserve caller-specific constants discovered by IPSCCP.
-  if (deferLocalSimplification(Level, Phase) && supportsCallSharing(TM))
+  if (PTO.MergeRustFunctions && deferLocalSimplification(Level, Phase) &&
+      supportsCallSharing(TM))
     MPM.addPass(MergeIdenticalRustFunctionsPass());
 
   // Attach metadata to indirect call sites indicating the set of functions
@@ -1919,6 +1946,10 @@ PassBuilder::buildModuleOptimizationPipeline(OptimizationLevel Level,
   // structurally similar regions.
   if (EnableIROutliner)
     MPM.addPass(IROutlinerPass());
+
+  if (PTO.MergeRustFunctions && deferLocalSimplification(Level, LTOPhase) &&
+      supportsCallSharing(TM))
+    MPM.addPass(EliminateDeadSharedArgumentsPass());
 
   // Now we need to do some global optimization transforms.
   // FIXME: It would seem like these should come first in the optimization
