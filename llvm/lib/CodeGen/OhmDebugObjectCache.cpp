@@ -8,6 +8,7 @@
 
 #include "OhmDebugObjectCache.h"
 #include "OhmLeafObject.h"
+#include "OhmTraitImports.h"
 #include "llvm-c/Core.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
@@ -240,12 +241,13 @@ bool contains(ArrayRef<StringRef> Choices, StringRef Value) {
 struct Invocation {
   std::string Root, Entries, Blobs, Cwd, Remap, Namespace;
   bool WithoutDebug = false;
-  bool PrepareComparisons = false;
+  bool PrepareLocalMethods = false;
+  bool TestHarness = false;
   std::optional<ohm::DebugObjectImageGeneration> Generation;
   bool imagesUnchanged() const {
     return Generation && Generation == ohm::getDebugObjectImageGeneration();
   }
-  explicit Invocation(bool Leaf = false) {
+  explicit Invocation(bool ForLineObjects = false) {
     if (std::getenv("OHM_DISABLE_DEBUG_OBJECT_CACHE"))
       return;
     auto Cmd = MemoryBuffer::getFileAsStream("/proc/self/cmdline");
@@ -261,22 +263,28 @@ struct Invocation {
     bool Ohm = false;
     bool Strip = false;
     bool ForceWarn = false;
+    bool CheckRelinkInputs = false;
+    bool EmitRelink = false;
+    StringRef TempsDir;
     for (size_t I = 1; I < Args.size(); ++I) {
       StringRef A = Args[I], Key, V;
       // Cargo requests this frontend lint when compiling workspace crates.
       // The whole command line still contributes to the object namespace.
-      if (Leaf && A == "--force-warn=unused_crate_dependencies")
+      if (ForLineObjects && A == "--test") {
+        TestHarness = true;
+        continue;
+      }
+      if (ForLineObjects && A == "--force-warn=unused_crate_dependencies")
         continue;
       if (A.starts_with("--")) {
         std::tie(Key, V) = A.split('=');
         if (Key == "--force-warn")
           ForceWarn = true;
-        else if (!contains({"--crate-name", "--crate-type", "--edition",
-                            "--emit", "--error-format", "--json", "--out-dir",
-                            "--extern", "--check-cfg", "--cfg", "--allow",
-                            "--warn", "--deny", "--forbid", "--cap-lints",
-                            "--remap-path-scope"},
-                           Key))
+        else if (!contains({"--crate-name", "--crate-type", "--edition", "--emit",
+                       "--error-format", "--json", "--out-dir", "--extern",
+                       "--check-cfg", "--cfg", "--allow", "--warn", "--deny",
+                       "--forbid", "--cap-lints", "--remap-path-scope"},
+                      Key))
           return;
         if (!A.contains('=')) {
           if (++I == Args.size())
@@ -328,6 +336,14 @@ struct Invocation {
           } else if (O == "incremental")
             Incremental = Value;
         } else if (Key == "-Z") {
+          if (O == "emit-rlink" && Value.empty()) {
+            EmitRelink = true;
+            continue;
+          }
+          if (O == "temps-dir" && sys::path::is_absolute(Value)) {
+            TempsDir = Value;
+            continue;
+          }
           if (!contains({"ohm-shared-stages", "public-api-hash", "threads",
                          "ohm-caller-local-cgus", "ohm-stable-cgu-merging",
                          "ohm-incremental-mono-partitions", "remap-cwd-prefix",
@@ -337,6 +353,8 @@ struct Invocation {
             return;
           if (O == "remap-cwd-prefix")
             Remap = Value.str();
+          if (O == "ohm-check-relink-inputs" && Value.empty())
+            CheckRelinkInputs = true;
           if (O == "ohm-shared-stages")
             Ohm = true;
         }
@@ -346,16 +364,25 @@ struct Invocation {
         return;
     }
     WithoutDebug = Debug.empty() || Debug == "0" || Debug == "none";
-    if (!Ohm || Source.empty() || !contains({"lib", "rlib"}, Crate) ||
-        Outputs != "dep-info,metadata,link" ||
-        !sys::path::is_absolute(Incremental) || Opt != "1" || LTO != "off" ||
-        Embed != "no" ||
+    // Cargo builds the test crate as an executable, emitting its objects
+    // for a separate relink step. This mode has no rlib metadata output.
+    if (TestHarness) {
+      if (!CheckRelinkInputs || !EmitRelink || TempsDir.empty() ||
+          !Crate.empty() || Outputs != "dep-info,link" || WithoutDebug)
+        return;
+    } else if (!Ohm || EmitRelink || !TempsDir.empty() ||
+               !contains({"lib", "rlib"}, Crate) ||
+               Outputs != "dep-info,metadata,link") {
+      return;
+    }
+    if (Source.empty() || !sys::path::is_absolute(Incremental) || Opt != "1" ||
+        LTO != "off" || Embed != "no" ||
         (!WithoutDebug && (Debug != "line-tables-only" || Strip)) ||
         Remap.empty())
       return;
     // Preparing the IR is independent of whether we can cache the resulting
     // object. Lint selection is immaterial until we might skip diagnostics.
-    PrepareComparisons = !WithoutDebug;
+    PrepareLocalMethods = !WithoutDebug;
     if (ForceWarn)
       return;
     // An ELF extension can change target passes without changing rustc, its
@@ -424,10 +451,10 @@ struct Invocation {
     Root = std::move(Base);
   }
 };
-Invocation &invocation(bool Leaf = false) {
-  if (Leaf) {
-    static Invocation ForLeaf(/*Leaf=*/true);
-    return ForLeaf;
+Invocation &invocation(bool ForLineObjects = false) {
+  if (ForLineObjects) {
+    static Invocation WithLines(/*ForLineObjects=*/true);
+    return WithLines;
   }
   static Invocation I;
   return I;
@@ -597,8 +624,23 @@ std::string exactObjectKey(Module &M, const Invocation &I, StringRef Target) {
   return toHex(H.final(), true);
 }
 
-StringRef exactObjectPayload(StringRef Record, StringRef Key) {
-  if (!Record.consume_front("OHMOBJ01") || Record.size() < 64)
+constexpr StringLiteral ExactMagic("OHMOBJ01");
+
+bool saveCheckedObject(StringRef Path, StringRef Key, StringRef Object,
+                       StringRef Header = ExactMagic) {
+  if (Object.size() > MaxOrigin - Header.size() - 64 ||
+      !Object.starts_with("\x7f"
+                          "ELF"))
+    return false;
+  BLAKE3 H;
+  frame(H, Key);
+  frame(H, Object);
+  auto Sum = toHex(H.final(), true);
+  return writeAtomic(Path, {Header, Sum, Object});
+}
+StringRef exactObjectPayload(StringRef Record, StringRef Key,
+                             StringRef Header = ExactMagic) {
+  if (!Record.consume_front(Header) || Record.size() < 64)
     return {};
   auto Stored = Record.take_front(64);
   auto Payload = Record.drop_front(64);
@@ -618,12 +660,19 @@ std::string machineTarget(const Module &M, const TargetMachine &TM) {
          std::to_string(unsigned(TM.getCodeModel())) + "|" +
          M.getDataLayoutStr();
 }
+struct TraitOrigin {
+  const TargetMachine *TM;
+  SmallVector<char, 0> Manifest;
+  std::string Key;
+  std::string Object;
+};
 struct LeafOrigin {
   const TargetMachine *Target;
   std::string Proof;
   std::string Object;
 };
 struct EarlyOrigin {
+  std::unique_ptr<TraitOrigin> Trait;
   Module *Input;
   std::string Key;
   std::string MachineKey;
@@ -633,6 +682,116 @@ struct EarlyOrigin {
       : Input(&M), Key(std::move(K)), Diagnostics(M.getContext()) {}
 };
 thread_local std::weak_ptr<EarlyOrigin> PendingEarly;
+constexpr StringLiteral TraitMagic("OHMTRAI2");
+
+// The checked payload contains the original ELF, followed by the line
+// certificate and import manifest. Only deliver the ELF after rebinding.
+bool splitTraitRecord(StringRef Payload, StringRef &Object,
+                      StringRef &Imports) {
+  if (Payload.size() < 8)
+    return false;
+  uint64_t Size = support::endian::read64le(Payload.take_back(8).data());
+  Payload = Payload.drop_back(8);
+  if (!Size || Size >= Payload.size())
+    return false;
+  Imports = Payload.take_back(Size);
+  Object = Payload.drop_back(Size);
+  return true;
+}
+
+// A quick way to recognize a unit from the common ancestor when switching
+// branches. This only decides when to serialize the full LLVM input. A
+// collision can cost a probe, but cannot authorize a hit.
+std::string inputShape(const Module &M, bool TestHarness) {
+  BLAKE3 Hash;
+  for (const Function &F : M) {
+    frame(Hash, F.getName());
+    char Blocks[8];
+    support::endian::write64le(Blocks, F.size());
+    Hash.update(StringRef(Blocks, sizeof(Blocks)));
+    // rustc checks for line movement on successive library builds. Test
+    // executables need that probe here, even if the source checksum changed.
+    if (TestHarness)
+      continue;
+    auto *SP = F.getSubprogram();
+    auto *File = SP ? SP->getFile() : nullptr;
+    if (File && File->getChecksum())
+      frame(Hash, File->getChecksum()->Value);
+  }
+  for (const GlobalVariable &G : M.globals())
+    frame(Hash, G.getName());
+  return toHex(Hash.final(), true);
+}
+
+// Look for the same closed optimizer input with source lines and the
+// spelling of selected Rust method imports projected out. Verify the
+// method paths and restore their current bindings before replay.
+bool tryTraitObject(Module &M, TargetMachine &TM, const Invocation &I,
+                    StringRef Output, void **Ticket) {
+  if (TM.getOptLevel() != CodeGenOptLevel::Less)
+    return false;
+  auto Trait = std::make_unique<TraitOrigin>();
+  Trait->TM = &TM;
+  SmallVector<char, 0> Input;
+  BLAKE3 H;
+  frame(H, TraitMagic);
+  frame(H, I.Namespace);
+  frame(H, machineTarget(M, TM));
+  frame(H, M.getModuleIdentifier());
+  // Keep the first shape for this unit until pruning, and the most recent
+  // import roster for trait rebinding. A ticket suppresses rustc's optimized
+  // DWARF lookup, so defer to it if neither hint suggests a donor.
+  auto ShouldProbe = [&](StringRef Imports) {
+    BLAKE3 Slot;
+    // Share this negative hint across rebuilds of loaded procedural macros.
+    // The object key above still binds the full compiler namespace.
+    frame(Slot, "ohm-line-object-hint-v2");
+    frame(Slot, M.getModuleIdentifier());
+    auto Path = joinPath(I.Entries, "llvmcache-" + toHex(Slot.final(), true));
+    std::string Shape = inputShape(M, I.TestHarness);
+    std::string Roster = hexDigest(Imports);
+    StringRef First = Shape;
+    size_t Size = Shape.size() + Roster.size();
+    auto Hint = readPrivate(Path, Size);
+    if (Hint && Hint->getBufferSize() == Size) {
+      First = Hint->getBuffer().take_front(Shape.size());
+      if (Hint->getBuffer().drop_front(Shape.size()) == Roster)
+        return First == Shape;
+    }
+    writeAtomic(Path, {First, Roster});
+    return true;
+  };
+  if (!ohm::writeTraitImportSignature(M, Input, Trait->Manifest, ShouldProbe) ||
+      Trait->Manifest.size() >= MaxOrigin)
+    return false;
+  frame(H, StringRef(Input.data(), Input.size()));
+  auto Key = toHex(H.final(), true);
+  StringRef Current(Trait->Manifest.data(), Trait->Manifest.size());
+  auto Saved = readPrivate(joinPath(I.Entries, "llvmcache-" + Key), MaxOrigin);
+  StringRef ObjectBytes, Manifest;
+  if (Saved &&
+      splitTraitRecord(exactObjectPayload(Saved->getBuffer(), Key, TraitMagic),
+                       ObjectBytes, Manifest)) {
+    auto Install = [&](StringRef Result, StringRef State) {
+      if (!I.imagesUnchanged() || !writeAtomic(Output, {Result}, 0666))
+        return false;
+      event(M.getModuleIdentifier(), State);
+      return true;
+    };
+    if (Current == Manifest)
+      return Install(ObjectBytes, "exact-line-hit");
+    SmallVector<char, 0> Object;
+    if (ohm::rebindTraitImports(ObjectBytes, Manifest, Current, Object))
+      return Install(StringRef(Object.data(), Object.size()),
+                     I.TestHarness ? "test-line-hit" : "trait-import-hit");
+  }
+  Trait->Key = std::move(Key);
+  auto Origin = std::make_shared<EarlyOrigin>(M, std::string());
+  Origin->Trait = std::move(Trait);
+  PendingEarly = Origin;
+  *Ticket = new std::shared_ptr<EarlyOrigin>(std::move(Origin));
+  return false;
+}
 
 // Check the binding to this exact object before adjusting any leaf.
 std::string loadLeafObject(StringRef Path, StringRef Proof) {
@@ -657,6 +816,14 @@ void startLeafObject(Module &M, TargetMachine &TM, const Invocation &I,
   frame(H, machineTarget(M, TM));
   frame(H, M.getModuleIdentifier());
   auto Key = toHex(H.final(), true);
+  if (*Ticket) {
+    // Both caches can enroll the object emitted for this module. Share
+    // its diagnostic observation and retain their independent keys.
+    auto &Origin = *static_cast<std::shared_ptr<EarlyOrigin> *>(*Ticket);
+    Origin->Key = std::move(Key);
+    Origin->Leaf = LeafOrigin{&TM, {}, {}};
+    return;
+  }
   auto Origin = std::make_shared<EarlyOrigin>(M, std::move(Key));
   Origin->Leaf = LeafOrigin{&TM, {}, {}};
   PendingEarly = Origin;
@@ -701,13 +868,6 @@ bool runExactObjectCache(Module &M, const Invocation &I, StringRef Target,
   if (Key.empty())
     return Emit();
   std::string Path = joinPath(I.Entries, "llvmcache-" + Key);
-  constexpr StringLiteral Header("OHMOBJ01");
-  auto Checksum = [&](StringRef Object) {
-    BLAKE3 Digest;
-    frame(Digest, Key);
-    frame(Digest, Object);
-    return toHex(Digest.final(), true);
-  };
   if (auto Saved = readPrivate(Path, MaxOrigin)) {
     StringRef Object = exactObjectPayload(Saved->getBuffer(), Key);
     if (!Object.empty() && I.imagesUnchanged()) {
@@ -725,14 +885,9 @@ bool runExactObjectCache(Module &M, const Invocation &I, StringRef Target,
     event(M.getModuleIdentifier(), "bypass", "machine diagnostics");
     return Changed;
   }
-  if (Object.starts_with("\x7f"
-                         "ELF") &&
-      Object.size() <= MaxOrigin - Header.size() - 64 && I.imagesUnchanged()) {
-    std::string Sum = Checksum(Object);
-    if (writeAtomic(Path, {Header, Sum, Object})) {
-      observedMachineObject(M, Key);
-      event(M.getModuleIdentifier(), "committed", "exact machine input");
-    }
+  if (I.imagesUnchanged() && saveCheckedObject(Path, Key, Object)) {
+    observedMachineObject(M, Key);
+    event(M.getModuleIdentifier(), "committed", "exact machine input");
   }
   return Changed;
 }
@@ -778,7 +933,7 @@ bool llvm::ohm::runLeafObjectCache(Module &M, CodeGenTargetMachineImpl &TM,
   Leaf.Proof = ohm_leaf::prepare(M, Origin->Key);
   if (Leaf.Proof.empty())
     return Emit();
-  const auto &I = invocation(/*Leaf=*/true);
+  const auto &I = invocation(/*ForLineObjects=*/true);
   auto Path = joinPath(I.Entries, "llvmcache-" + Origin->Key);
   auto Object = loadLeafObject(Path, Leaf.Proof);
   if (!Object.empty() && I.imagesUnchanged()) {
@@ -799,6 +954,21 @@ bool llvm::ohm::runDebugObjectCache(Module &M, CodeGenTargetMachineImpl &TM,
                                     raw_svector_ostream &Out,
                                     function_ref<bool()> Emit) {
 #if defined(__linux__) && defined(__x86_64__)
+  // Bind the donor to the bytes produced for this live module, before the
+  // caller writes its object file. Finish the record only on rustc success.
+  auto Pending = PendingEarly.lock();
+  TraitOrigin *Trait = nullptr;
+  if (Pending && Pending->Input == &M && Pending->Trait &&
+      Pending->Trait->TM == &TM && Out.str().empty()) {
+    Trait = Pending->Trait.get();
+    if (!Pending->Leaf)
+      PendingEarly.reset();
+  }
+  auto Capture = scope_exit([&] {
+    if (Trait && Out.str().size() <= MaxOrigin - Trait->Manifest.size())
+      Trait->Object = Out.str().str();
+  });
+
   // This precedes all cache filesystem activity, including toolchain identity
   // reads and the creation of source or object directories.
   if (!Out.str().empty() ||
@@ -892,23 +1062,75 @@ bool llvm::ohm::runDebugObjectCache(Module &M, CodeGenTargetMachineImpl &TM,
 }
 
 #if defined(__linux__) && defined(__x86_64__)
+// A macro can put its impl inside a module-level `const _: ()`. The
+// anonymous constant has its own ordinal, which changes when an earlier
+// macro expansion adds an unrelated constant. Recognize the v0 parent
+// path Nv (Nt)* C <crate> <modules> s<digit>_1__, including identifier
+// lengths, so an ordinary identifier containing that spelling is distinct.
+static std::optional<size_t> anonymousConstantDigit(StringRef Path) {
+  if (!Path.consume_front("Nv"))
+    return std::nullopt;
+  size_t Identifiers = 1;
+  while (Path.consume_front("Nt"))
+    ++Identifiers;
+  if (!Path.consume_front("C"))
+    return std::nullopt;
+  if (Path.consume_front("s")) {
+    while (!Path.empty() && isAlnum(Path.front()))
+      Path = Path.drop_front();
+    if (!Path.consume_front("_"))
+      return std::nullopt;
+  }
+  for (size_t I = 0; I < Identifiers; ++I) {
+    size_t Length;
+    if (Path.consumeInteger(10, Length) || !Length)
+      return std::nullopt;
+    Path.consume_front("_");
+    if (Length > Path.size())
+      return std::nullopt;
+    Path = Path.drop_front(Length);
+  }
+  if (Path.size() <= 6 || Path.front() != 's' || !isAlnum(Path[1]) ||
+      !Path.drop_front(2).starts_with("_1__"))
+    return std::nullopt;
+  return Path.size() - 1;
+}
+
 // The disambiguator in a Rust v0 impl path counts earlier impls in the
 // module. Removing an unrelated impl can rename a tiny comparison in every
 // CGU that uses it. The trait and Self paths already identify the operation.
 // Give local copies a consistent disambiguator before computing the cache
 // keys. Edit one base-62 digit in place to preserve v0 backreference offsets.
-static std::optional<std::string> localTraitComparisonName(Function &F) {
+static bool isScalarComparison(Function &F) {
+  if (!F.getName().starts_with("_RNvXs") ||
+      !F.getReturnType()->isIntegerTy(1))
+    return false;
+  auto *Ret = dyn_cast<ReturnInst>(F.front().getTerminator());
+  auto *Cmp = Ret ? dyn_cast<ICmpInst>(Ret->getReturnValue()) : nullptr;
+  return Cmp && Cmp->isEquality() &&
+         all_of(F.front(), [](const Instruction &I) {
+           if (auto *Load = dyn_cast<LoadInst>(&I))
+             return Load->isSimple();
+           return isa<CastInst, ICmpInst, ReturnInst>(I);
+         });
+}
+
+static std::optional<std::string> localImplMethodName(Function &F) {
   StringRef Name = F.getName();
-  if (!Name.starts_with("_RNvXs") || Name.size() < 9 || Name[7] != '_' ||
-      !F.hasInternalLinkage() || F.hasSection() || F.size() != 1 ||
-      F.front().size() > 8 || !F.getReturnType()->isIntegerTy(1) ||
+  StringRef Path = Name;
+  if (!Path.consume_front("_R"))
+    return std::nullopt;
+  Path.consume_front("I");
+  if ((!Path.consume_front("NvXs") && !Path.consume_front("NvMs")) ||
+      Path.size() < 3 || Path[1] != '_' || !F.hasInternalLinkage() ||
+      F.hasSection() || F.size() != 1 || F.front().size() > 8 ||
       F.hasOptNone() || F.hasFnAttribute(Attribute::NoInline) ||
       F.hasAddressTaken())
     return std::nullopt;
 
   constexpr StringLiteral Digits =
       "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  size_t Digit = Digits.find(Name[6]);
+  size_t Digit = Digits.find(Path.front());
   if (Digit == StringRef::npos)
     return std::nullopt;
   auto *SP = F.getSubprogram();
@@ -925,22 +1147,21 @@ static std::optional<std::string> localTraitComparisonName(Function &F) {
   if (!Scope || Scope->getName() != ("{impl#" + Twine(Digit + 2) + "}").str())
     return std::nullopt;
 
-  auto *Ret = dyn_cast<ReturnInst>(F.front().getTerminator());
-  auto *Cmp = Ret ? dyn_cast<ICmpInst>(Ret->getReturnValue()) : nullptr;
-  if (!Cmp || !Cmp->isEquality() ||
-      !all_of(F.front(), [](const Instruction &I) {
-        if (auto *Load = dyn_cast<LoadInst>(&I))
-          return Load->isSimple();
-        return isa<CastInst, ICmpInst, ReturnInst>(I);
-      }))
+  auto *Parent = dyn_cast_or_null<DINamespace>(Scope->getScope());
+  auto Ordinal = Parent && Parent->getName() == "_"
+                     ? anonymousConstantDigit(Path.drop_front(2))
+                     : std::nullopt;
+  if (!Ordinal && !isScalarComparison(F))
     return std::nullopt;
 
   std::string Result = Name.str();
-  Result[6] = '0';
+  Result[Name.size() - Path.size()] = '0';
+  if (Ordinal)
+    Result[Name.size() - *Ordinal] = '0';
   return Result;
 }
 
-void llvm::ohm::prepareLocalTraitComparisons(Module &M) {
+void llvm::ohm::prepareLocalImplMethods(Module &M) {
   if (M.getModuleFlag("ProfileSummary"))
     return;
   struct Method {
@@ -949,7 +1170,7 @@ void llvm::ohm::prepareLocalTraitComparisons(Module &M) {
   };
   SmallVector<Method, 4> Methods;
   for (Function &F : M)
-    if (auto Name = localTraitComparisonName(F))
+    if (auto Name = localImplMethodName(F))
       Methods.push_back({std::move(*Name), &F});
   if (Methods.empty() || !canIntroduceRustSymbols(M))
     return;
@@ -994,15 +1215,16 @@ extern "C" int ohm_early_object_begin_v1(LLVMModuleRef Ref,
       !sys::path::is_absolute(StringRef(Output, Length)) ||
       std::getenv("OHM_DISABLE_EARLY_OBJECT_CACHE"))
     return 0;
-  bool WithoutDebug = !M.getNamedMetadata("llvm.dbg.cu");
   // Rust probes this cache before the line-table cache on regular
   // incremental units. Prepare the module before taking either key.
-  if (!WithoutDebug && invocation().PrepareComparisons)
-    ohm::prepareLocalTraitComparisons(M);
-  if (WithoutDebug ? !ohm::isLargeDebugObjectInput(M, true)
-                   : !ohm_leaf::candidate(M))
+  if (M.getNamedMetadata("llvm.dbg.cu") && invocation().PrepareLocalMethods)
+    ohm::prepareLocalImplMethods(M);
+  const bool WithoutDebug = !M.getNamedMetadata("llvm.dbg.cu");
+  const bool Large = ohm::isLargeDebugObjectInput(M, true);
+  const bool Leaf = !WithoutDebug && ohm_leaf::candidate(M);
+  if (!Large && !Leaf)
     return 0;
-  const auto &I = invocation(/*Leaf=*/!WithoutDebug);
+  const auto &I = invocation(/*ForLineObjects=*/!WithoutDebug);
   if (I.Root.empty() || I.WithoutDebug != WithoutDebug || !I.imagesUnchanged() ||
       !ordinaryModule(M, I.WithoutDebug))
     return 0;
@@ -1014,7 +1236,11 @@ extern "C" int ohm_early_object_begin_v1(LLVMModuleRef Ref,
   if (!WithoutDebug) {
     if (!ohm::canUseDebugObjectCache())
       return 0;
-    startLeafObject(M, *reinterpret_cast<TargetMachine *>(TM), I, Ticket);
+    auto &Machine = *reinterpret_cast<TargetMachine *>(TM);
+    if (Large && tryTraitObject(M, Machine, I, StringRef(Output, Length), Ticket))
+      return 1;
+    if (Leaf && !I.TestHarness)
+      startLeafObject(M, Machine, I, Ticket);
     return 0;
   }
   SmallVector<char, 128> State;
@@ -1066,11 +1292,26 @@ extern "C" void ohm_early_object_end_v1(void *Ticket, int Completed) {
   if (!Holder || !Completed)
     return;
   const auto &Entry = **Holder;
-  const auto &I = invocation(Entry.Leaf.has_value());
+  const auto &I = invocation(Entry.Trait || Entry.Leaf);
   if (Entry.Diagnostics.hasDiagnostics() || !I.imagesUnchanged())
     return;
   if (Entry.Leaf)
-    return storeLeafObject(joinPath(I.Entries, "llvmcache-" + Entry.Key), Entry);
+    storeLeafObject(joinPath(I.Entries, "llvmcache-" + Entry.Key), Entry);
+  if (Entry.Trait) {
+    auto &R = *Entry.Trait;
+    if (R.Object.empty())
+      return;
+    R.Object.append(R.Manifest.data(), R.Manifest.size());
+    char Size[8];
+    support::endian::write64le(Size, R.Manifest.size());
+    R.Object.append(Size, sizeof(Size));
+    if (saveCheckedObject(joinPath(I.Entries, "llvmcache-" + R.Key),
+                          R.Key, R.Object, TraitMagic))
+      event(Entry.Input->getModuleIdentifier(), "trait-import-committed");
+    return;
+  }
+  if (Entry.Leaf)
+    return;
   if (Entry.MachineKey.empty())
     return;
   auto Sum = earlyIndexChecksum(Entry.Key, Entry.MachineKey);
