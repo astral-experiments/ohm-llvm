@@ -292,7 +292,9 @@ bool llvm::getClosedOptimizerContextV1(const Module &Input,
   // metadata operands with no bitcode value number and the side link that
   // makes a BasicBlock address-taken. Numbers follow the stable root walk.
   ContextHasher Hash;
-  Hash.text("LLVM closed optimizer context v1");
+  // Predecessors from the line-number-only is_stmt emitter can have
+  // different statement markers even when the module matches exactly.
+  Hash.text("LLVM closed optimizer context v2");
   Hash.text(I.DefaultTargetCPU);
   Hash.text(I.DefaultTargetFeatures);
   Hash.word(C.shouldDiscardValueNames());

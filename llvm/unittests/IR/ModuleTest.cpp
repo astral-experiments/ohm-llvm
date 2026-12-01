@@ -46,7 +46,7 @@ TEST(ModuleTest, ClosedContextHashPreservesUnalignedRecords) {
       Word(S.size());
       Bytes.append(S.begin(), S.end());
     };
-    Text("LLVM closed optimizer context v1");
+    Text("LLVM closed optimizer context v2");
     Text("");
     Text("");
     Word(0);
