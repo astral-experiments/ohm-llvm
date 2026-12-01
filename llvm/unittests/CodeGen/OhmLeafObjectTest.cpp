@@ -62,7 +62,7 @@ TEST(OhmLeafInput, RoundsRangesOnTheActualDonorAndRestoresTheLiteral) {
   EXPECT_FALSE(ohm_leaf::prepare(*M, "session").empty());
   auto *F = M->getFunction(Name);
   auto Attr = F->getAttributes().getRetAttrs().getAttribute(Attribute::Range);
-  EXPECT_EQ(Attr.getValueAsConstantRange().getUpper(), APInt(16, 976));
+  EXPECT_EQ(Attr.getValueAsConstantRange().getUpper(), APInt(16, 1024));
   auto *Ret = cast<ReturnInst>(&F->getEntryBlock().front());
   EXPECT_EQ(cast<ConstantInt>(Ret->getReturnValue())->getZExtValue(), 501u);
 }
@@ -168,7 +168,7 @@ std::string loadKey(unsigned Upper, LoadUse Kind) {
                             Result);
   if (Kind == LoadUse::Collision)
     Result = B.CreateOr(
-        Result, B.CreateZExt(Load(B.getInt32Ty(), 976), B.getInt64Ty()));
+        Result, B.CreateZExt(Load(B.getInt32Ty(), 1024), B.getInt64Ty()));
   B.CreateRet(Result);
   return ohm_leaf::prepare(*M, "session");
 }
@@ -177,19 +177,30 @@ TEST(OhmLeafInput, ProjectsOnlyLoadsWithEquivalentMasksAndShifts) {
   std::string Key = loadKey(974, LoadUse::MaskAndShift);
   ASSERT_FALSE(Key.empty());
   EXPECT_EQ(Key, loadKey(975, LoadUse::MaskAndShift));
+  EXPECT_EQ(Key, loadKey(976, LoadUse::MaskAndShift));
+  EXPECT_EQ(Key, loadKey(977, LoadUse::MaskAndShift));
+  EXPECT_EQ(Key, loadKey(1024, LoadUse::MaskAndShift));
+  auto Next = loadKey(1025, LoadUse::MaskAndShift);
+  ASSERT_FALSE(Next.empty());
+  EXPECT_NE(Key, Next);
   for (auto Kind :
        {LoadUse::Compared, LoadUse::WiderMask, LoadUse::SmallerShift})
     EXPECT_TRUE(loadKey(974, Kind).empty());
 }
 
 TEST(OhmLeafInput, KeepsRangesDistinguishableWhenNarrowingLoads) {
-  // SelectionDAG can truncate [0, 976) on the i32 load to i16. Preserve
+  // SelectionDAG can truncate [0, 1024) on the i32 load to i16. Preserve
   // the distinct range of the first load when memory nodes are merged.
   EXPECT_TRUE(loadKey(974, LoadUse::Collision).empty());
 }
 
 enum class EarlyUse {
   Split,
+  Recombined,
+  RepeatedLoad,
+  ExtraIndexUse,
+  ExtraBitUse,
+  WrongMask,
   OtherComputation,
   Compare,
   Signed,
@@ -210,8 +221,9 @@ std::string earlyKey(unsigned Upper, EarlyUse Use = EarlyUse::Split) {
   auto *Leaf = M->getFunction(Name);
   Attribute Tag = Leaf->getAttributes().getRetAttr(Attribute::Range);
   auto Helper = [&](StringRef Name) {
-    auto *F = Function::Create(FunctionType::get(I64, {I16}, false),
-                               GlobalValue::InternalLinkage, Name, *M);
+    auto *F =
+        Function::Create(FunctionType::get(I64, {I16, B.getPtrTy()}, false),
+                         GlobalValue::InternalLinkage, Name, *M);
     F->addParamAttr(0, Tag);
     B.SetInsertPoint(BasicBlock::Create(C, "entry", F));
     return F;
@@ -224,7 +236,22 @@ std::string earlyKey(unsigned Upper, EarlyUse Use = EarlyUse::Split) {
                      ? B.CreateSDiv(Extended, B.getInt64(K))
                      : B.CreateUDiv(Extended, B.getInt64(K));
   Value *Bit = B.CreateZExt(B.CreateURem(Arg, B.getInt16(K)), I64);
-  Value *Result = B.CreateAdd(Index, Bit);
+  Value *Result;
+  if (Use == EarlyUse::Recombined) {
+    auto *Tag = B.CreateOr(B.CreateShl(Index, 6), Bit);
+    Result = B.CreateZExt(B.CreateICmpUGE(Tag, B.getInt64(976)), I64);
+  } else {
+    auto *Ptr = B.CreateGEP(I64, Split->getArg(1), Index);
+    auto *Word = B.CreateLoad(I64, Ptr);
+    auto *Mask =
+        B.CreateShl(B.getInt64(Use == EarlyUse::WrongMask ? 2 : 1), Bit);
+    auto *Test = B.CreateAnd(Word, Mask);
+    Result = B.CreateZExt(B.CreateICmpNE(Test, B.getInt64(0)), I64);
+  }
+  if (Use == EarlyUse::ExtraIndexUse)
+    Result = B.CreateAdd(Result, Index);
+  if (Use == EarlyUse::ExtraBitUse)
+    Result = B.CreateAdd(Result, Bit);
   if (Use == EarlyUse::Compare)
     Result = B.CreateSelect(B.CreateICmpULT(Arg, B.getInt16(974)), Result, Bit);
   if (Use == EarlyUse::OtherComputation)
@@ -234,7 +261,7 @@ std::string earlyKey(unsigned Upper, EarlyUse Use = EarlyUse::Split) {
   auto *Forward = Helper("forward");
   if (Use == EarlyUse::NonLocal)
     Forward->setLinkage(GlobalValue::ExternalLinkage);
-  auto *Call = B.CreateCall(Split, {Forward->getArg(0)});
+  auto *Call = B.CreateCall(Split, {Forward->getArg(0), Forward->getArg(1)});
   if (Use == EarlyUse::CallSiteRange)
     Call->addParamAttr(0, Tag);
   B.CreateRet(Call);
@@ -247,8 +274,14 @@ std::string earlyKey(unsigned Upper, EarlyUse Use = EarlyUse::Split) {
   Load->setMetadata(LLVMContext::MD_range, MD);
   Load->setMetadata(LLVMContext::MD_noundef, MDTuple::get(C, {}));
   if (Use == EarlyUse::ExtraCaller)
-    B.CreateCall(Forward, {B.getInt16(0)});
-  B.CreateRet(B.CreateCall(Forward, {Load}));
+    B.CreateCall(Forward, {B.getInt16(0), Root->getArg(0)});
+  Value *Member = B.CreateCall(Forward, {Load, Root->getArg(0)});
+  if (Use == EarlyUse::RepeatedLoad) {
+    auto *Again = B.CreateLoad(I16, Root->getArg(0));
+    auto *Past = B.CreateICmpUGE(Again, B.getInt16(976));
+    Member = B.CreateAnd(Member, B.CreateZExt(Past, I64));
+  }
+  B.CreateRet(Member);
 
   constexpr StringLiteral Anchor = "ohm.leaf.ranges";
   if (Use == EarlyUse::Occupied)
@@ -258,7 +291,7 @@ std::string earlyKey(unsigned Upper, EarlyUse Use = EarlyUse::Split) {
     Other = std::make_unique<Module>("other", C);
 
   std::string Proof = ohm_leaf::prepareEarly(*M, "session");
-  unsigned Actual = Proof.empty() ? Upper : 976;
+  unsigned Actual = Proof.empty() ? Upper : alignTo(Upper, 64);
   EXPECT_EQ(Actual, getConstantRangeFromMetadata(
                         *Load->getMetadata(LLVMContext::MD_range))
                         .getUpper()
@@ -284,7 +317,7 @@ std::string earlyKey(unsigned Upper, EarlyUse Use = EarlyUse::Split) {
     auto *Ranges = M->getNamedMetadata(Anchor);
     EXPECT_NE(nullptr, Ranges);
     if (Ranges)
-      EXPECT_EQ(16u, Ranges->getNumOperands());
+      EXPECT_EQ(64u, Ranges->getNumOperands());
     // A subsequent proof still sees all rooted metadata in this context.
     std::array<uint8_t, 32> Closed;
     EXPECT_TRUE(getClosedModuleHashV1(*M, Closed));
@@ -297,9 +330,34 @@ TEST(OhmLeafInput, EarlyTransfersRetainBothProjectionIntervals) {
   ASSERT_FALSE(Key.empty());
   EXPECT_EQ(Key, earlyKey(975));
   EXPECT_EQ(Key, earlyKey(976));
+  EXPECT_EQ(Key, earlyKey(977));
+  EXPECT_EQ(Key, earlyKey(1024));
+  auto Next = earlyKey(1025);
+  ASSERT_FALSE(Next.empty());
+  EXPECT_NE(Key, Next);
   auto Other = earlyKey(975, EarlyUse::OtherComputation);
   ASSERT_FALSE(Other.empty());
   EXPECT_NE(Key, Other);
+}
+
+TEST(OhmLeafInput, KeepsLargeRangesInsideTheUnsignedTagDomain) {
+  // The early proof requires a nonnegative i16 upper bound.
+  EXPECT_FALSE(earlyKey(32704).empty());
+  EXPECT_TRUE(earlyKey(32705).empty());
+  EXPECT_TRUE(earlyKey(32767).empty());
+  for (unsigned Upper : {32768u, 65535u}) {
+    EXPECT_TRUE(earlyKey(Upper).empty());
+    EXPECT_TRUE(loadKey(Upper, LoadUse::MaskAndShift).empty());
+  }
+
+  // Selection can accept 32768 as an exclusive endpoint. The last
+  // possible tag is still nonnegative and no new quotient is introduced.
+  LLVMContext C;
+  auto M = rules(C, 501, 32767);
+  ASSERT_FALSE(ohm_leaf::prepare(*M, "session").empty());
+  auto Attr =
+      M->getFunction(Name)->getAttributes().getRetAttr(Attribute::Range);
+  EXPECT_EQ(Attr.getValueAsConstantRange().getUpper(), APInt(16, 32768));
 }
 
 TEST(OhmLeafInput, EarlyMaskDoesNotHideMetadataObservers) {
@@ -321,7 +379,17 @@ TEST(OhmLeafInput, EarlyRejectionRestoresInput) {
         EarlyUse::Occupied, EarlyUse::OpenContext})
     EXPECT_TRUE(earlyKey(974, Use).empty());
   // Even when the upper bound is already aligned, validate the observation.
-  EXPECT_TRUE(earlyKey(976, EarlyUse::Compare).empty());
+  EXPECT_TRUE(earlyKey(1024, EarlyUse::Compare).empty());
+}
+
+TEST(OhmLeafInput, RejectsSecondReadOfProjectedTag) {
+  EXPECT_TRUE(earlyKey(976, EarlyUse::RepeatedLoad).empty());
+}
+
+TEST(OhmLeafInput, RejectsCorrelatedTagObservations) {
+  for (auto Use : {EarlyUse::Recombined, EarlyUse::ExtraIndexUse,
+                   EarlyUse::ExtraBitUse, EarlyUse::WrongMask})
+    EXPECT_TRUE(earlyKey(974, Use).empty());
 }
 
 TEST(OhmLeafInput, RefusesOtherTargetsAndSmallTags) {
@@ -381,7 +449,7 @@ TEST_F(OhmLeafObject, EarlyReusePreservesWhichReturnsAreEqual) {
         // The return ranges match only after projection.
         F->removeRetAttr(Attribute::Range);
         F->addRetAttr(Attribute::get(
-            C, Attribute::Range, ConstantRange(APInt(16, 0), APInt(16, 976))));
+            C, Attribute::Range, ConstantRange(APInt(16, 0), APInt(16, 1024))));
       }
       return M;
     };
@@ -398,7 +466,7 @@ TEST_F(OhmLeafObject, EarlyReusePreservesWhichReturnsAreEqual) {
     ASSERT_FALSE(SameProof.empty());
     EXPECT_TRUE(ohm_leaf::tryReuse(SameProof, Witness, Donor).empty());
 
-    auto Renumbered = make(Distinct, 503, 975);
+    auto Renumbered = make(Distinct, 503, 977);
     auto Proof = ohm_leaf::prepareEarly(*Renumbered, "session");
     auto Actual = ohm_leaf::tryReuse(Proof, Witness, Donor);
     ASSERT_FALSE(Actual.empty());
@@ -414,7 +482,7 @@ TEST_F(OhmLeafObject, MatchesAFreshObjectAfterOneOfTwoEqualReturnsChanges) {
   auto Witness = ohm_leaf::enroll(First, Donor);
   ASSERT_FALSE(Witness.empty());
 
-  auto M = rules(Current, 502, 975);
+  auto M = rules(Current, 502, 977);
   auto Proof = ohm_leaf::prepare(*M, "session");
   auto Actual = ohm_leaf::tryReuse(Proof, Witness, Donor);
   ASSERT_FALSE(Actual.empty());
@@ -453,7 +521,7 @@ TEST_F(OhmLeafObject, RejectsOtherInputsAndCorruptObjects) {
   EXPECT_TRUE(ohm_leaf::tryReuse(OtherSession, Witness, Donor).empty());
 
   LLVMContext Wider;
-  auto Wide = rules(Wider, 502, 977);
+  auto Wide = rules(Wider, 502, 1025);
   auto OtherBucket = ohm_leaf::prepare(*Wide, "session");
   EXPECT_TRUE(ohm_leaf::tryReuse(OtherBucket, Witness, Donor).empty());
 
