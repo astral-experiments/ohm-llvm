@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -46,13 +47,16 @@ bool AlwaysInlineImpl(
     if (!MaxInstructions || F.isInterposable() ||
         F.getInstructionCount() > MaxInstructions)
       return false;
-    // Leave stack growth to the regular cost model. A single alloca can
-    // substantially increase the size of every recursive caller frame.
+    // Leave stack growth and calls that require a single site to the regular
+    // inliner, which considers each caller and whether the callee will die.
     return none_of(F.args(),
                    [](const Argument &A) { return A.hasByValAttr(); }) &&
-           none_of(instructions(F),
-                   [](const Instruction &I) { return isa<AllocaInst>(I); });
+           none_of(instructions(F), [](const Instruction &I) {
+             const auto *CB = dyn_cast<CallBase>(&I);
+             return isa<AllocaInst>(I) || (CB && CB->cannotDuplicate());
+           });
   };
+  DenseMap<Function *, unsigned> ExtraCalls;
   SmallSetVector<CallBase *, 16> Calls;
   bool Changed = false;
   SmallVector<Function *, 16> InlinedComdatFunctions;
@@ -70,6 +74,7 @@ bool AlwaysInlineImpl(
     std::optional<InlineResult> CanInlineWithAttributes =
         getAttributeBasedInliningDecision(CB, &Callee, CalleeTTI, GetTLI);
     if (!CanInlineWithAttributes && IsSmall(Callee) && Caller->size() < 256 &&
+        ExtraCalls.lookup(Caller) < MaxInstructions &&
         AttributeFuncs::areInlineCompatible(*Caller, Callee))
       CanInlineWithAttributes = InlineResult::success();
     if (!CanInlineWithAttributes || !CanInlineWithAttributes->isSuccess()) {
@@ -98,6 +103,11 @@ bool AlwaysInlineImpl(
       });
       return false;
     }
+
+    // Later callees see the calls cloned by earlier inlines. Bound their
+    // growth even when every layer fits in a single basic block.
+    if (MaxInstructions && IFI.InlinedCallSites.size() > 1)
+      ExtraCalls[Caller] += IFI.InlinedCallSites.size() - 1;
 
     emitInlinedIntoBasedOnCost(ORE, DLoc, Block, Callee, *Caller,
                                InlineCost::getAlways(InlineReason),
