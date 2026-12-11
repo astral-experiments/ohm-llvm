@@ -264,19 +264,23 @@ struct Invocation {
     bool Ohm = false;
     bool Strip = false;
     bool ForceWarn = false;
+    bool FrontendLint = false;
     bool CheckRelinkInputs = false;
     bool EmitRelink = false;
     StringRef TempsDir;
     for (size_t I = 1; I < Args.size(); ++I) {
       StringRef A = Args[I], Key, V;
-      // Cargo requests this frontend lint when compiling workspace crates.
+      // Cargo requests this frontend-only lint on workspace crates. It is
+      // independent of machine diagnostics for no-debug and line objects.
       // The whole command line still contributes to the object namespace.
       if (ForLineObjects && A == "--test") {
         TestHarness = true;
         continue;
       }
-      if (ForLineObjects && A == "--force-warn=unused_crate_dependencies")
+      if (A == "--force-warn=unused_crate_dependencies") {
+        FrontendLint = true;
         continue;
+      }
       if (A.starts_with("--")) {
         std::tie(Key, V) = A.split('=');
         if (Key == "--force-warn")
@@ -384,7 +388,7 @@ struct Invocation {
     // Preparing the IR is independent of whether we can cache the resulting
     // object. Lint selection is immaterial until we might skip diagnostics.
     PrepareLocalMethods = !WithoutDebug;
-    if (ForceWarn)
+    if (ForceWarn || (FrontendLint && !ForLineObjects && !WithoutDebug))
       return;
     // An ELF extension can change target passes without changing rustc, its
     // driver, libLLVM, or the input IR. getenv() loses constructors' unsets.
@@ -884,6 +888,55 @@ std::string earlyIndexChecksum(StringRef Early, StringRef Machine) {
   frame(H, Machine);
   return toHex(H.final(), true);
 }
+// The index contains only a suggested import roster. Bind it to the
+// projected machine input before loading the checked object. An arbitrary
+// or stale roster cannot authorize a hit.
+struct MachineImports {
+  SmallVector<char, 0> Names;
+  std::string Key;
+  std::string Hint;
+
+  StringRef names() const { return {Names.data(), Names.size()}; }
+  std::string forNames(StringRef Roster) const {
+    BLAKE3 H;
+    frame(H, "ohm-machine-binding-v1");
+    frame(H, Key);
+    frame(H, Roster);
+    return toHex(H.final(), true);
+  }
+  std::string prepare(Module &M, const Invocation &I, StringRef Target) {
+    SmallVector<char, 0> Bytes;
+    // Preserve the original cache format on an ineligible or incomplete
+    // projection. Only assign Hint after serializing the complete module.
+    if (!ohm::writeMachineImportSignature(M, Bytes, Names))
+      return exactObjectKey(M, I, Target);
+    BLAKE3 H;
+    frame(H, "ohm-machine-imports-v1");
+    frame(H, I.Namespace);
+    frame(H, Target);
+    frame(H, M.getModuleIdentifier());
+    frame(H, StringRef(Bytes.data(), Bytes.size()));
+    Key = toHex(H.final(), true);
+    Hint = joinPath(I.Entries, "llvmcache-" + Key);
+    return forNames(names());
+  }
+  bool load(const Invocation &I, SmallVectorImpl<char> &Output) const {
+    if (Hint.empty())
+      return false;
+    auto Prior = readPrivate(Hint, 1u << 20);
+    if (!Prior || Prior->getBuffer() == names())
+      return false;
+    StringRef Roster = Prior->getBuffer();
+    std::string Old = forNames(Roster);
+    auto Saved = readPrivate(joinPath(I.Entries, "llvmcache-" + Old), MaxOrigin);
+    if (!Saved)
+      return false;
+    StringRef Object = exactObjectPayload(Saved->getBuffer(), Old);
+    return !Object.empty() && ohm::rebindMachineImports(
+        Object, Roster, names(), Output);
+  }
+};
+
 bool runExactObjectCache(Module &M, const Invocation &I, StringRef Target,
                          raw_svector_ostream &Out, function_ref<bool()> Emit) {
   LLVMContext &Ctx = M.getContext();
@@ -893,7 +946,8 @@ bool runExactObjectCache(Module &M, const Invocation &I, StringRef Target,
     event(M.getModuleIdentifier(), "bypass", "explicit compiler diagnostics");
     return Emit();
   }
-  std::string Key = exactObjectKey(M, I, Target);
+  MachineImports Imports;
+  std::string Key = Imports.prepare(M, I, Target);
   if (Key.empty())
     return Emit();
   std::string Path = joinPath(I.Entries, "llvmcache-" + Key);
@@ -907,6 +961,15 @@ bool runExactObjectCache(Module &M, const Invocation &I, StringRef Target,
     }
   }
 
+  SmallVector<char, 0> Rebound;
+  if (Imports.load(I, Rebound) && I.imagesUnchanged()) {
+    Out << StringRef(Rebound.data(), Rebound.size());
+    if (saveCheckedObject(Path, Key, Out.str()))
+      observedMachineObject(M, Key);
+    event(M.getModuleIdentifier(), "machine-import-hit");
+    return false;
+  }
+
   DiagnosticObservation Diagnostics(Ctx);
   bool Changed = Emit();
   StringRef Object = Out.str();
@@ -915,6 +978,8 @@ bool runExactObjectCache(Module &M, const Invocation &I, StringRef Target,
     return Changed;
   }
   if (I.imagesUnchanged() && saveCheckedObject(Path, Key, Object)) {
+    if (!Imports.Hint.empty())
+      writeAtomic(Imports.Hint, {Imports.names()});
     observedMachineObject(M, Key);
     event(M.getModuleIdentifier(), "committed", "exact machine input");
   }
