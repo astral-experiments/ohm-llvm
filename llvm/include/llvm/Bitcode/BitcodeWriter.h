@@ -53,6 +53,7 @@ class BitcodeWriter {
       const Module &M, raw_ostream &Out,
       function_ref<StringRef(const Function &)> GetName, bool OmitAsmLocations);
   friend bool writeClosedDwarfLineCertificateV1(const Module &, raw_ostream &);
+  friend bool writeClosedCallerLineCertificateV1(const Module &, raw_ostream &);
 
   std::unique_ptr<BitstreamWriter> Stream;
 
