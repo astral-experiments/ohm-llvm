@@ -333,8 +333,14 @@ bool hashEarlyModule(Module &M, unsigned Rounded, bool HasLoads, Digest &Out) {
   if (HasLoads) {
     Ranges = M.getOrInsertNamedMetadata(Name);
     MDBuilder B(M.getContext());
-    for (unsigned N = Rounded - 15; N <= Rounded; ++N)
-      Ranges->addOperand(B.createRange(APInt(16, 0), APInt(16, N)));
+    for (unsigned N = Rounded - 15; N <= Rounded; ++N) {
+      auto *Range = B.createRange(APInt(16, 0), APInt(16, N));
+      Ranges->addOperand(Range);
+      // rustc may have wrapped the original bound before attaching it to
+      // the load. Represent the same wrappers for every bound in the group
+      // so the optimizer sees the state encoded in the cache key.
+      MetadataAsValue::get(M.getContext(), Range);
+    }
   }
   auto Erase = scope_exit([&] {
     if (Ranges)
