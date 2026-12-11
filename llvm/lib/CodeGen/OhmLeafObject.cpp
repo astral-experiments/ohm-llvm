@@ -26,6 +26,7 @@
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/OhmOptimizerState.h"
@@ -239,14 +240,203 @@ bool canProjectLoad(Instruction &I, uint16_t Upper, uint16_t Rounded) {
   return canProjectLoadsIn(*I.getFunction(), Upper, Rounded);
 }
 
-bool hasTagRange(const MDNode *MD, uint16_t Upper) {
+bool hasTagRange(const MDNode *MD, uint16_t Upper, bool Sentinel = false) {
   if (!MD || !isa<MDTuple>(MD) || MD->isDistinct() || MD->getNumOperands() != 2)
     return false;
   auto *Low = mdconst::dyn_extract<ConstantInt>(MD->getOperand(0));
   auto *High = mdconst::dyn_extract<ConstantInt>(MD->getOperand(1));
   return Low && High && Low->getType() == High->getType() &&
-         Low->getBitWidth() == 16 && Low->isZero() &&
+         Low->getBitWidth() == 16 &&
+         (Sentinel ? Low->isMinusOne() : Low->isZero()) &&
          High->getZExtValue() == Upper;
+}
+
+// Restrict field addresses to constant byte offsets, as used by Rust.
+std::optional<uint64_t> byteOffset(const GetElementPtrInst &Field) {
+  if (!Field.isInBounds() || !Field.getSourceElementType()->isIntegerTy(8) ||
+      Field.getNumIndices() != 1)
+    return std::nullopt;
+  auto *Index = dyn_cast<ConstantInt>(Field.getOperand(1));
+  if (!Index || Index->isNegative() || !Index->getValue().isIntN(31))
+    return std::nullopt;
+  return Index->getZExtValue();
+}
+
+// A call on another field can return the pointer and expose the tag
+// through a second offset. Follow single-use pointer forwards until an
+// opaque void call. Reject address computations and non-pointer reads
+// inside the forwarders themselves.
+bool forwardsField(const Value *V, uint64_t Bytes, unsigned &Budget) {
+  while (V->hasOneUse()) {
+    const Use &U = *V->use_begin();
+    auto *Call = dyn_cast<CallBase>(U.getUser());
+    if (!Call || !Call->isArgOperand(&U) || Call->hasOperandBundles())
+      return false;
+    auto *F = Call->getCalledFunction();
+    if (!F || F->isIntrinsic())
+      return false;
+    if (F->isDeclaration())
+      return Call->getType()->isVoidTy();
+    if (!Call->getType()->isPointerTy())
+      return false;
+    for (const BasicBlock &BB : *F)
+      for (const Instruction &I : BB) {
+        if (!Budget-- || isa<GetElementPtrInst, IntToPtrInst>(I))
+          return false;
+        if (auto *Read = dyn_cast<LoadInst>(&I)) {
+          auto *Ptr = dyn_cast<PointerType>(Read->getType());
+          if (!Ptr || F->getDataLayout().getTypeStoreSize(Ptr) > Bytes)
+            return false;
+        } else if (auto *Write = dyn_cast<StoreInst>(&I)) {
+          if (!isa<AllocaInst>(Write->getPointerOperand()))
+            return false;
+        } else if (I.mayReadOrWriteMemory()) {
+          auto *C = dyn_cast<CallBase>(&I);
+          if (!C || !C->getCalledFunction() ||
+              !C->getCalledFunction()->isDeclaration() ||
+              isa<AnyMemIntrinsic>(C))
+            return false;
+        }
+      }
+    V = Call;
+  }
+  return false;
+}
+
+// A local consumer of a copied aggregate may read the non-empty tag.
+// Check its uses of the parameter, including the offset. An unrelated
+// tag read elsewhere in the function gives no information about this one.
+bool consumesCopy(const Use &U, uint16_t Upper, uint64_t Offset,
+                  unsigned &Budget) {
+  auto *Call = dyn_cast<CallBase>(U.getUser());
+  if (!Call || !Call->isArgOperand(&U) || Call->hasOperandBundles() ||
+      !Call->getType()->isVoidTy())
+    return false;
+  auto *F = Call->getCalledFunction();
+  if (!F || (F->isIntrinsic() && !isa<LifetimeIntrinsic>(Call)))
+    return false;
+  if (F->isDeclaration())
+    return true;
+  unsigned Arg = Call->getArgOperandNo(&U);
+  if (Arg >= F->arg_size() || !F->getArg(Arg)->hasNoAliasAttr())
+    return false;
+  bool Found = false;
+  for (const Use &V : F->getArg(Arg)->uses()) {
+    if (!Budget--)
+      return false;
+    auto *I = V.getUser();
+    if (auto *Read = dyn_cast<LoadInst>(I)) {
+      auto *Ptr = dyn_cast<PointerType>(Read->getType());
+      if (!Ptr || F->getDataLayout().getTypeStoreSize(Ptr) > Offset)
+        return false;
+      continue;
+    }
+    if (auto *Opaque = dyn_cast<CallBase>(I)) {
+      auto *Target = Opaque->getCalledFunction();
+      if (!Opaque->isArgOperand(&V) || !Target || !Target->isDeclaration() ||
+          Target->isIntrinsic() || Opaque->getType()->isPointerTy())
+        return false;
+      continue;
+    }
+    auto *Field = dyn_cast<GetElementPtrInst>(I);
+    if (!Field || !Field->hasOneUse())
+      return false;
+    auto At = byteOffset(*Field);
+    if (!At)
+      return false;
+    auto *User = *Field->user_begin();
+    if (*At != Offset) {
+      if (*At >= Offset || !forwardsField(Field, Offset - *At, Budget))
+        return false;
+      continue;
+    }
+    auto *Load = dyn_cast<LoadInst>(User);
+    if (Found || !Load || !Load->getType()->isIntegerTy(16) ||
+        !hasTagRange(Load->getMetadata(LLVMContext::MD_range), Upper))
+      return false;
+    Found = true;
+  }
+  return Found;
+}
+
+// Inlining and CSE can expose another read of the same tag. To limit
+// missed folds, look for an isolated field in a local aggregate passed
+// to opaque routines or copied to a temporary for a void call.
+bool isolatedAggregate(const Use &Except, uint16_t Upper, uint64_t Offset,
+                       unsigned &Budget) {
+  for (const Use &U : Except.get()->uses()) {
+    if (!Budget--)
+      return false;
+    if (&U == &Except)
+      continue;
+    auto *Call = dyn_cast<CallBase>(U.getUser());
+    if (!Call || !Call->isArgOperand(&U) || Call->hasOperandBundles() ||
+        !Call->getType()->isVoidTy())
+      return false;
+    auto *F = Call->getCalledFunction();
+    if (!F || !F->isDeclaration())
+      return false;
+    if (!F->isIntrinsic() || isa<LifetimeIntrinsic>(Call))
+      continue;
+    auto *Copy = dyn_cast<MemCpyInst>(Call);
+    if (!Copy || Copy->isVolatile() || &Copy->getRawSourceUse() != &U ||
+        !isa<AllocaInst>(Copy->getRawDest()))
+      return false;
+    for (const Use &V : Copy->getRawDest()->uses()) {
+      if (!Budget--)
+        return false;
+      if (V.getUser() != Copy && !consumesCopy(V, Upper, Offset, Budget))
+        return false;
+    }
+  }
+  return true;
+}
+
+bool isolatedTagField(const GetElementPtrInst &Field, uint16_t Upper) {
+  unsigned Budget = 256;
+  auto Offset = byteOffset(Field);
+  const Use &Pointer = Field.getOperandUse(Field.getPointerOperandIndex());
+  if (!Offset || !isolatedAggregate(Pointer, Upper, *Offset, Budget))
+    return false;
+  auto *Base = Field.getPointerOperand();
+  if (isa<AllocaInst>(Base))
+    return true;
+  auto *Arg = dyn_cast<Argument>(Base);
+  if (!Arg || !Arg->hasNoAliasAttr())
+    return false;
+  // If the reader can be inlined, check every actual argument as well.
+  for (const Use &U : Arg->getParent()->uses()) {
+    auto *Caller = dyn_cast<CallBase>(U.getUser());
+    if (!Caller || !Caller->isCallee(&U) || Caller->hasOperandBundles() ||
+        Caller->getCalledFunction() != Arg->getParent() ||
+        Arg->getArgNo() >= Caller->arg_size())
+      return false;
+    const Use &Actual = Caller->getArgOperandUse(Arg->getArgNo());
+    if (!isa<AllocaInst>(Actual.get()) ||
+        !isolatedAggregate(Actual, Upper, *Offset, Budget))
+      return false;
+  }
+  return true;
+}
+
+// An optional enum can reserve -1 for None. A direct test of that
+// sentinel cannot distinguish the additional nonnegative values admitted
+// by rounding the upper bound. Keep the widened range on a cache miss so
+// the optimizer always consumes the same facts as the fingerprint.
+bool testsOnlySentinel(Instruction &I, uint16_t Upper) {
+  auto *Load = dyn_cast<LoadInst>(&I);
+  if (!Load || !Load->isSimple() || !Load->getType()->isIntegerTy(16) ||
+      !Load->getMetadata(LLVMContext::MD_noundef) || !Load->hasOneUse() ||
+      Load->isUsedByMetadata())
+    return false;
+  auto *Field = dyn_cast<GetElementPtrInst>(Load->getPointerOperand());
+  if (!Field || !Field->hasOneUse() || !isolatedTagField(*Field, Upper))
+    return false;
+  auto *Test = dyn_cast<ICmpInst>(*Load->user_begin());
+  if (!Test || !Test->isEquality())
+    return false;
+  auto *Value = dyn_cast<ConstantInt>(Test->getOperand(1));
+  return Value && Value->isMinusOne();
 }
 
 // Before inlining, a bitset lookup can pass the tag through local calls.
@@ -325,22 +515,29 @@ bool canProjectEarlyLoad(Instruction &I, Attribute Tag, unsigned Upper,
 // entire group in a fixed order, including on an aligned bound. Keep this
 // private metadata on success so later line and trait proofs also see the
 // complete context. Never overwrite an existing named node.
-bool hashEarlyModule(Module &M, unsigned Rounded, bool HasLoads, Digest &Out) {
+bool hashEarlyModule(Module &M, unsigned Rounded, bool HasLoads,
+                     bool HasSentinels, Digest &Out) {
   constexpr StringLiteral Name = "ohm.leaf.ranges";
   if (M.getNamedMetadata(Name))
     return false;
   NamedMDNode *Ranges = nullptr;
-  if (HasLoads) {
+  if (HasLoads || HasSentinels) {
     Ranges = M.getOrInsertNamedMetadata(Name);
     MDBuilder B(M.getContext());
-    for (unsigned N = Rounded - 15; N <= Rounded; ++N) {
-      auto *Range = B.createRange(APInt(16, 0), APInt(16, N));
-      Ranges->addOperand(Range);
-      // rustc may have wrapped the original bound before attaching it to
-      // the load. Represent the same wrappers for every bound in the group
-      // so the optimizer sees the state encoded in the cache key.
-      MetadataAsValue::get(M.getContext(), Range);
-    }
+    auto Root = [&](uint16_t Low) {
+      for (unsigned N = Rounded - 15; N <= Rounded; ++N) {
+        auto *Range = B.createRange(APInt(16, Low), APInt(16, N));
+        Ranges->addOperand(Range);
+        // rustc may have wrapped the original bound before attaching it to
+        // the load. Represent the same wrappers for every bound in the group
+        // so the optimizer sees the state encoded in the cache key.
+        MetadataAsValue::get(M.getContext(), Range);
+      }
+    };
+    if (HasLoads)
+      Root(0);
+    if (HasSentinels)
+      Root(UINT16_MAX);
   }
   auto Erase = scope_exit([&] {
     if (Ranges)
@@ -589,6 +786,7 @@ static std::string prepareLeaf(Module &M, StringRef Configuration, bool Early) {
   auto &C = M.getContext();
   SmallVector<ProjectedFunction> Functions;
   SmallVector<std::pair<Instruction *, MDNode *>> Loads;
+  SmallVector<std::pair<Instruction *, MDNode *>> Sentinels;
   if (Early && (Rounded.isNegative() ||
                 Log2_32(Upper - 1) != Log2_32(Rounded.getZExtValue() - 1)))
     return {};
@@ -635,6 +833,11 @@ static std::string prepareLeaf(Module &M, StringRef Configuration, bool Early) {
           if (!I.hasMetadataOtherThanDebugLoc())
             continue;
           auto *MD = I.getMetadata(LLVMContext::MD_range);
+          if (Early && hasTagRange(MD, Upper, /*Sentinel=*/true) &&
+              testsOnlySentinel(I, Upper)) {
+            Sentinels.emplace_back(&I, MD);
+            continue;
+          }
           if (!hasTagRange(MD, Upper))
             continue;
           if (Early) {
@@ -661,6 +864,11 @@ static std::string prepareLeaf(Module &M, StringRef Configuration, bool Early) {
     for (const auto &Load : Loads)
       Load.first->setMetadata(LLVMContext::MD_range, MD);
   }
+  if (!Sentinels.empty()) {
+    MDNode *MD = MDBuilder(C).createRange(APInt::getAllOnes(16), Rounded);
+    for (const auto &Load : Sentinels)
+      Load.first->setMetadata(LLVMContext::MD_range, MD);
+  }
   for (auto &L : Leaves)
     L.Ret->setOperand(0, ConstantInt::get(L.Value->getType(), 0));
   auto Restore = scope_exit([&] {
@@ -671,10 +879,13 @@ static std::string prepareLeaf(Module &M, StringRef Configuration, bool Early) {
   size_t Size = 0;
   Digest Closed;
   bool Valid =
-      Early ? hashEarlyModule(M, Rounded.getZExtValue(), !Loads.empty(), Closed)
+      Early ? hashEarlyModule(M, Rounded.getZExtValue(), !Loads.empty(),
+                              !Sentinels.empty(), Closed)
             : ohm_bc_save_v1(reinterpret_cast<LLVMModuleRef>(&M), &IR, &Size);
   if (!Valid) {
     for (const auto &Load : Loads)
+      Load.first->setMetadata(LLVMContext::MD_range, Load.second);
+    for (const auto &Load : Sentinels)
       Load.first->setMetadata(LLVMContext::MD_range, Load.second);
     for (const auto &Function : Functions)
       Function.F->setAttributes(Function.Original);
