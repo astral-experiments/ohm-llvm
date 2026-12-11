@@ -197,6 +197,8 @@ enum class EarlyUse {
   CallSiteRange,
   NonLocal,
   ExtraCaller,
+  WrappedRange,
+  DetachedRangeUser,
   Occupied,
   OpenContext
 };
@@ -257,7 +259,18 @@ std::string earlyKey(unsigned Upper, EarlyUse Use = EarlyUse::Split) {
   if (Use == EarlyUse::OpenContext)
     Other = std::make_unique<Module>("other", C);
 
+  // Model the wrapper rustc can create for just the original bound.
+  CallInst *Outside = nullptr;
+  if (Use == EarlyUse::WrappedRange || Use == EarlyUse::DetachedRangeUser) {
+    auto *Wrapped = MetadataAsValue::get(C, MD);
+    if (Use == EarlyUse::DetachedRangeUser) {
+      auto *Ty = FunctionType::get(B.getVoidTy(), {Wrapped->getType()}, false);
+      Outside = CallInst::Create(Ty, PoisonValue::get(B.getPtrTy()), {Wrapped});
+    }
+  }
   std::string Proof = ohm_leaf::prepareEarly(*M, "session");
+  if (Outside)
+    Outside->deleteValue();
   unsigned Actual = Proof.empty() ? Upper : 976;
   EXPECT_EQ(Actual, getConstantRangeFromMetadata(
                         *Load->getMetadata(LLVMContext::MD_range))
@@ -285,11 +298,22 @@ std::string earlyKey(unsigned Upper, EarlyUse Use = EarlyUse::Split) {
     EXPECT_NE(nullptr, Ranges);
     if (Ranges)
       EXPECT_EQ(16u, Ranges->getNumOperands());
+    if (Ranges && Use == EarlyUse::WrappedRange)
+      for (auto *Range : Ranges->operands())
+        EXPECT_NE(nullptr, MetadataAsValue::getIfExists(C, Range));
     // A subsequent proof still sees all rooted metadata in this context.
     std::array<uint8_t, 32> Closed;
     EXPECT_TRUE(getClosedModuleHashV1(*M, Closed));
   }
   return Proof;
+}
+
+TEST(OhmLeafInput, EarlyProjectionAccountsForRangeWrappers) {
+  auto Key = earlyKey(974, EarlyUse::WrappedRange);
+  ASSERT_FALSE(Key.empty());
+  EXPECT_EQ(Key, earlyKey(975, EarlyUse::WrappedRange));
+  EXPECT_EQ(Key, earlyKey(976));
+  EXPECT_TRUE(earlyKey(974, EarlyUse::DetachedRangeUser).empty());
 }
 
 TEST(OhmLeafInput, EarlyTransfersRetainBothProjectionIntervals) {
