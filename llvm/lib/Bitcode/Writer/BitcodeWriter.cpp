@@ -268,7 +268,7 @@ public:
 protected:
   void writePerModuleGlobalValueSummary();
   void writeGUIDList(
-      function_ref<StringRef(const Function &)> DeclarationName = nullptr);
+      function_ref<StringRef(const GlobalObject &)> DeclarationName = nullptr);
 
 private:
   void writePerModuleFunctionSummaryRecord(
@@ -308,7 +308,8 @@ private:
 /// Class to manage the bitcode writing for a module.
 class ModuleBitcodeWriter : public ModuleBitcodeWriterBase {
   DwarfLineCertificate *LineCertificate;
-  function_ref<StringRef(const Function &)> DeclarationName;
+  function_ref<StringRef(const GlobalObject &)> DeclarationName;
+  bool ProjectDataColumns = false;
   /// True if a module hash record should be written.
   bool GenerateHash;
 
@@ -331,7 +332,7 @@ public:
       ModuleHash *ModHash = nullptr, DebugObjectSourceMap *SourceMap = nullptr,
       MachineUseState *Uses = nullptr,
       DwarfLineCertificate *LineCertificate = nullptr,
-      function_ref<StringRef(const Function &)> DeclarationName = nullptr)
+      function_ref<StringRef(const GlobalObject &)> DeclarationName = nullptr)
       : ModuleBitcodeWriterBase(M, StrtabBuilder, Stream,
                                 ShouldPreserveUseListOrder, Index, Uses,
                                 LineCertificate ? LineCertificate->enumerationHints()
@@ -1710,8 +1711,14 @@ void ModuleBitcodeWriter::writeModuleInfo() {
     //             linkage, alignment, section, visibility, threadlocal,
     //             unnamed_addr, externally_initialized, dllstorageclass,
     //             comdat, attributes, DSO_Local, GlobalSanitizer, code_model]
-    Vals.push_back(addToStrtab(GV.getName()));
-    Vals.push_back(GV.getName().size());
+    StringRef Name =
+        DeclarationName && GV.isDeclaration() ? DeclarationName(GV) : GV.getName();
+    if (Name != GV.getName() && LineCertificate && !ProjectDataColumns) {
+      LineCertificate->findProjectableColumns();
+      ProjectDataColumns = true;
+    }
+    Vals.push_back(addToStrtab(Name));
+    Vals.push_back(Name.size());
     Vals.push_back(VE.getTypeID(GV.getValueType()));
     Vals.push_back(GV.getType()->getAddressSpace() << 2 | 2 | GV.isConstant());
     Vals.push_back(GV.isDeclaration() ? 0 :
@@ -2317,7 +2324,8 @@ void ModuleBitcodeWriter::writeDILexicalBlock(const DILexicalBlock *N,
   Record.push_back(VE.getMetadataOrNullID(N->getFile()));
   Record.push_back(LineCertificate ? LineCertificate->line(N->getFile(), N->getLine())
                                    : VE.debugLine(N, N->getLine()));
-  Record.push_back(N->getColumn());
+  Record.push_back(ProjectDataColumns ? LineCertificate->lexicalColumn(N)
+                                      : N->getColumn());
 
   Stream.EmitRecord(bitc::METADATA_LEXICAL_BLOCK, Record, Abbrev);
   Record.clear();
@@ -5083,7 +5091,7 @@ void ModuleBitcodeWriterBase::writePerModuleGlobalValueSummary() {
 }
 
 void ModuleBitcodeWriterBase::writeGUIDList(
-    function_ref<StringRef(const Function &)> DeclarationName) {
+    function_ref<StringRef(const GlobalObject &)> DeclarationName) {
   const ValueEnumerator::ValueList &Vals = VE.getValues();
   const size_t Max = Vals.size();
 
@@ -5096,7 +5104,7 @@ void ModuleBitcodeWriterBase::writeGUIDList(
     // Non-local declarations without explicit GUID metadata derive the
     // serialized GUID from the same spelling as their module record.
     if (DeclarationName && !GV.hasLocalLinkage())
-      if (auto *F = dyn_cast<Function>(&GV); F && F->isDeclaration()) {
+      if (auto *F = dyn_cast<GlobalObject>(&GV); F && F->isDeclaration()) {
         StringRef Name = DeclarationName(*F);
         if (Name != F->getName() && !F->hasMetadata())
           GUID = GlobalValue::getGUIDAssumingExternalLinkage(Name);
@@ -5779,6 +5787,15 @@ void BitcodeWriter::writeModule(const Module &M,
                   nullptr);
 }
 
+static auto projectFunctionNames(
+    function_ref<StringRef(const Function &)> Name) {
+  return [Name](const GlobalObject &G) {
+    if (const auto *F = dyn_cast<Function>(&G))
+      return Name(*F);
+    return G.getName();
+  };
+}
+
 void BitcodeWriter::writeModuleImpl(const Module &M,
                                     bool ShouldPreserveUseListOrder,
                                     const ModuleSummaryIndex *Index,
@@ -5795,10 +5812,14 @@ void BitcodeWriter::writeModuleImpl(const Module &M,
   assert(M.isMaterialized());
   Mods.push_back(const_cast<Module *>(&M));
 
+  auto Project = projectFunctionNames(Name);
+  function_ref<StringRef(const GlobalObject &)> GetName;
+  if (Name)
+    GetName = Project;
   ModuleBitcodeWriter ModuleWriter(M, StrtabBuilder, *Stream,
                                    ShouldPreserveUseListOrder, Index,
                                    GenerateHash, ModHash, SourceMap, Uses,
-                                   nullptr, Name);
+                                   nullptr, GetName);
   if (!Uses || Uses->Complete)
     ModuleWriter.write();
 }
@@ -5918,6 +5939,15 @@ bool llvm::writeProjectedDwarfLineCertificate(
 bool llvm::writeProjectedDwarfLineCertificate(
     const Module &M, raw_ostream &Out,
     function_ref<StringRef(const Function &)> GetName, bool OmitAsmLocations) {
+  if (!GetName)
+    return writeProjectedDwarfImportCertificate(M, Out, {}, OmitAsmLocations);
+  auto Project = projectFunctionNames(GetName);
+  return writeProjectedDwarfImportCertificate(M, Out, Project, OmitAsmLocations);
+}
+
+bool llvm::writeProjectedDwarfImportCertificate(
+    const Module &M, raw_ostream &Out,
+    function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations) {
   if (!M.isMaterialized() || !M.getTargetTriple().isOSBinFormatELF() ||
       !preserveUseListOrder(true))
     return false;

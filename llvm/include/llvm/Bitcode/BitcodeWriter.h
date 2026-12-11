@@ -26,6 +26,7 @@ namespace llvm {
 
 class BitstreamWriter;
 class Module;
+class GlobalObject;
 class raw_ostream;
 
 struct DebugObjectSourceMap;
@@ -48,6 +49,11 @@ LLVM_ABI bool writeProjectedMachineInput(
     const Module &M, SmallVectorImpl<char> &Bytes,
     function_ref<StringRef(const Function &)> Name);
 
+/// Also project selected external data declarations in the closed certificate.
+LLVM_ABI bool writeProjectedDwarfImportCertificate(
+    const Module &M, raw_ostream &Out,
+    function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations);
+
 class BitcodeWriter {
   friend bool writeProjectedMachineInput(
       const Module &, SmallVectorImpl<char> &,
@@ -62,9 +68,9 @@ class BitcodeWriter {
                        MachineUseState *Uses = nullptr,
                        function_ref<StringRef(const Function &)> Name = {});
 
-  friend bool writeProjectedDwarfLineCertificate(
+  friend bool writeProjectedDwarfImportCertificate(
       const Module &M, raw_ostream &Out,
-      function_ref<StringRef(const Function &)> GetName, bool OmitAsmLocations);
+      function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations);
   friend bool writeClosedDwarfLineCertificateV1(const Module &, raw_ostream &);
 
   std::unique_ptr<BitstreamWriter> Stream;
