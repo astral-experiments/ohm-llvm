@@ -188,6 +188,200 @@ TEST(OhmLeafInput, KeepsRangesDistinguishableWhenNarrowingLoads) {
   EXPECT_TRUE(loadKey(974, LoadUse::Collision).empty());
 }
 
+enum class SentinelUse {
+  Equal,
+  Different,
+  ComparedToZero,
+  Ordered,
+  AdditionalUse,
+  RepeatLoad,
+  RepeatField,
+  NegativeOffset,
+  Identity,
+  Copy,
+  ReadCopy,
+  Nested,
+  Move,
+  AliasedArgument,
+  Volatile,
+  NoNoundef,
+  OpenContext
+};
+
+std::string sentinelKey(unsigned Upper, SentinelUse Use) {
+  LLVMContext C;
+  auto M = rules(C, 501, Upper);
+  IRBuilder<> B(C);
+  auto *Ty =
+      FunctionType::get(B.getInt1Ty(), {B.getPtrTy(), B.getPtrTy()}, false);
+  auto *F = Function::Create(Ty, GlobalValue::ExternalLinkage, "reader", *M);
+  B.SetInsertPoint(BasicBlock::Create(C, "entry", F));
+  auto *Base = F->getArg(0);
+  Base->addAttr(Attribute::NoAlias);
+  // GEP sign-extends narrow indices. An i8 -1 is not byte offset 255.
+  auto *Index = Use == SentinelUse::NegativeOffset ? B.getInt8(-1)
+                                                   : B.getInt64(8);
+  auto *Field = B.CreateInBoundsGEP(B.getInt8Ty(), Base, Index);
+  auto *Load = B.CreateLoad(B.getInt16Ty(), Field);
+  auto *Sentinel = B.getInt16(-1);
+  auto *Range = MDTuple::get(C, {ConstantAsMetadata::get(Sentinel),
+                                 ConstantAsMetadata::get(B.getInt16(Upper))});
+  Load->setMetadata(LLVMContext::MD_range, Range);
+  if (Upper != 976)
+    MetadataAsValue::get(C, Range);
+  Load->setVolatile(Use == SentinelUse::Volatile);
+  if (Use != SentinelUse::NoNoundef)
+    Load->setMetadata(LLVMContext::MD_noundef, MDTuple::get(C, {}));
+
+  auto Predicate = ICmpInst::ICMP_EQ;
+  if (Use == SentinelUse::Different)
+    Predicate = ICmpInst::ICMP_NE;
+  if (Use == SentinelUse::Ordered)
+    Predicate = ICmpInst::ICMP_ULT;
+  auto *Test = B.CreateICmp(
+      Predicate, Load, Use == SentinelUse::ComparedToZero ? B.getInt16(0)
+                                                          : Sentinel);
+  if (Use == SentinelUse::AdditionalUse)
+    Test = B.CreateOr(Test, B.CreateICmpEQ(Load, B.getInt16(974)));
+  auto Compare = [&](Value *Ptr) {
+    auto *Other = B.CreateLoad(B.getInt16Ty(), Ptr);
+    Test = B.CreateOr(Test, B.CreateICmpEQ(Other, B.getInt16(974)));
+  };
+  auto Read = [&](Value *Ptr) {
+    Compare(B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), Ptr, 8));
+  };
+  if (Use == SentinelUse::RepeatLoad)
+    Compare(Field);
+  if (Use == SentinelUse::RepeatField)
+    Read(Base);
+  if (Use == SentinelUse::Identity) {
+    auto *ID = Function::Create(
+        FunctionType::get(B.getPtrTy(), {B.getPtrTy()}, false),
+        GlobalValue::InternalLinkage, "identity", *M);
+    IRBuilder<> H(BasicBlock::Create(C, "entry", ID));
+    H.CreateRet(ID->getArg(0));
+    Read(B.CreateCall(ID, {Base}));
+  }
+  if (Use == SentinelUse::Copy || Use == SentinelUse::ReadCopy ||
+      Use == SentinelUse::Move || Use == SentinelUse::Nested) {
+    auto *Dest = B.CreateAlloca(B.getInt8Ty(), B.getInt32(16));
+    if (Use == SentinelUse::Move)
+      B.CreateMemMove(Dest, Align(1), Base, Align(1), 16);
+    else
+      B.CreateMemCpy(Dest, Align(1), Base, Align(1), 16);
+    if (Use == SentinelUse::ReadCopy) {
+      Read(Dest);
+    } else {
+      auto *SinkTy = FunctionType::get(B.getVoidTy(), {B.getPtrTy()}, false);
+      auto *Sink = Function::Create(SinkTy, GlobalValue::ExternalLinkage,
+                                    "consume", *M);
+      if (Use == SentinelUse::Move) {
+        B.CreateCall(Sink, {Dest});
+      } else {
+        // The copied tag is read in an internal consumer with a separately
+        // checked bitset use. Another field is passed on by pointer.
+        auto *Consume = Function::Create(SinkTy, GlobalValue::InternalLinkage,
+                                         "read", *M);
+        Consume->addParamAttr(0, Attribute::NoAlias);
+        IRBuilder<> H(BasicBlock::Create(C, "entry", Consume));
+        auto *Ptr = Consume->getArg(0);
+        auto *At = H.CreateConstInBoundsGEP1_64(H.getInt8Ty(), Ptr, 8);
+        auto *Tag = H.CreateLoad(H.getInt16Ty(), At);
+        auto *Bounds = MDTuple::get(
+            C, {ConstantAsMetadata::get(B.getInt16(0)),
+                ConstantAsMetadata::get(B.getInt16(Upper))});
+        Tag->setMetadata(LLVMContext::MD_range, Bounds);
+        Tag->setMetadata(LLVMContext::MD_noundef, MDTuple::get(C, {}));
+        H.CreateUDiv(H.CreateZExt(Tag, H.getInt64Ty()), H.getInt64(64));
+        H.CreateURem(Tag, H.getInt16(64));
+        auto *Sub = H.CreateConstInBoundsGEP1_64(H.getInt8Ty(), Ptr, 4);
+        auto *ID = Function::Create(
+            FunctionType::get(H.getPtrTy(), {H.getPtrTy()}, false),
+            GlobalValue::InternalLinkage, "forward", *M);
+        IRBuilder<> R(BasicBlock::Create(C, "entry", ID));
+        R.CreateRet(ID->getArg(0));
+        Value *Next = H.CreateCall(ID, {Sub});
+        if (Use == SentinelUse::Nested) {
+          // A second offset through the returned pointer reaches the tag.
+          Next = H.CreateConstInBoundsGEP1_64(H.getInt8Ty(), Next, 4);
+          H.CreateLoad(StructType::get(H.getInt16Ty()), Next);
+        }
+        H.CreateCall(Sink, {Next});
+        H.CreateRetVoid();
+        B.CreateCall(Consume, {Dest});
+      }
+    }
+  }
+  if (Use == SentinelUse::AliasedArgument) {
+    Read(F->getArg(1));
+    auto *Caller =
+        Function::Create(FunctionType::get(B.getInt1Ty(), false),
+                         GlobalValue::ExternalLinkage, "caller", *M);
+    IRBuilder<> H(BasicBlock::Create(C, "entry", Caller));
+    auto *Local = H.CreateAlloca(B.getInt8Ty(), B.getInt32(16));
+    H.CreateRet(H.CreateCall(F, {Local, Local}));
+  }
+  B.CreateRet(Test);
+  std::unique_ptr<Module> Other;
+  if (Use == SentinelUse::OpenContext)
+    Other = std::make_unique<Module>("other", C);
+
+  auto Key = ohm_leaf::prepareEarly(*M, "session");
+  auto *Anchor = M->getNamedMetadata("ohm.leaf.ranges");
+  if (Use == SentinelUse::Equal || Use == SentinelUse::Different ||
+      Use == SentinelUse::Copy) {
+    EXPECT_FALSE(Key.empty());
+    unsigned Rounded = alignTo(Upper, 16);
+    EXPECT_EQ(getConstantRangeFromMetadata(
+                  *Load->getMetadata(LLVMContext::MD_range)),
+              ConstantRange(APInt::getAllOnes(16), APInt(16, Rounded)));
+    EXPECT_NE(nullptr, Anchor);
+    if (Anchor) {
+      EXPECT_EQ(Use == SentinelUse::Copy ? 32u : 16u,
+                Anchor->getNumOperands());
+      for (auto *Bound : Anchor->operands())
+        EXPECT_NE(nullptr, MetadataAsValue::getIfExists(C, Bound));
+    }
+    std::array<uint8_t, 32> Closed;
+    EXPECT_TRUE(getClosedModuleHashV1(*M, Closed));
+  } else {
+    EXPECT_EQ(Range, Load->getMetadata(LLVMContext::MD_range));
+    if (Use == SentinelUse::Nested) {
+      EXPECT_FALSE(Key.empty());
+      EXPECT_NE(nullptr, Anchor);
+      if (Anchor)
+        EXPECT_EQ(16u, Anchor->getNumOperands());
+    } else {
+      EXPECT_EQ(nullptr, Anchor);
+    }
+    if (Use == SentinelUse::OpenContext)
+      EXPECT_TRUE(Key.empty());
+  }
+  return Key;
+}
+
+TEST(OhmLeafInput, EarlyProjectionOfOptionalEnumTests) {
+  for (auto Use : {SentinelUse::Equal, SentinelUse::Different,
+                   SentinelUse::Copy}) {
+    auto Key = sentinelKey(974, Use);
+    EXPECT_EQ(Key, sentinelKey(975, Use));
+    EXPECT_EQ(Key, sentinelKey(976, Use));
+    EXPECT_NE(Key, sentinelKey(977, Use));
+  }
+  for (auto Use : {SentinelUse::ComparedToZero, SentinelUse::Ordered,
+                   SentinelUse::AdditionalUse, SentinelUse::Volatile,
+                   SentinelUse::NoNoundef, SentinelUse::RepeatLoad,
+                   SentinelUse::RepeatField, SentinelUse::NegativeOffset,
+                   SentinelUse::Identity, SentinelUse::ReadCopy,
+                   SentinelUse::Move, SentinelUse::AliasedArgument,
+                   SentinelUse::Nested}) {
+    auto Key = sentinelKey(974, Use);
+    if (!Key.empty())
+      EXPECT_NE(Key, sentinelKey(975, Use));
+  }
+  EXPECT_TRUE(sentinelKey(974, SentinelUse::OpenContext).empty());
+}
+
 enum class EarlyUse {
   Split,
   OtherComputation,
