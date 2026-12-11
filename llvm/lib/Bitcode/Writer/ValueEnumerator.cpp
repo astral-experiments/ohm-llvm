@@ -619,7 +619,9 @@ ValueEnumerator::ValueEnumerator(const Module &M,
                                  ValueEnumerationHints Hints)
     : OmittedAsmLocation(Hints.OmittedAsmLocation),
       ShouldPreserveUseListOrder(ShouldPreserveUseListOrder) {
-  if (ShouldPreserveUseListOrder && !Hints.HasClosedUseOrder)
+  // The line certificate proves use order, but a caller-location certificate
+  // also needs the optimizer's external users and metadata uses.
+  if (ShouldPreserveUseListOrder && (Uses || !Hints.HasClosedUseOrder))
     UseListOrders = predictUseListOrder(M, Uses, Hints);
   MetadataMap.reserve(Hints.InstructionCount / 2);
   ValueMap.reserve(Hints.InstructionCount / 4);
