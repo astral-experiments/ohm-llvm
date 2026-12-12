@@ -1701,6 +1701,8 @@ void ModuleBitcodeWriter::writeModuleInfo() {
     Vals.clear();
   }
 
+  if (LineCertificate && DeclarationName)
+    VE.setSourceMap(LineCertificate->prepareAccessors(M, DeclarationName));
   writeGUIDList(DeclarationName);
 
   // Emit the global variable information.

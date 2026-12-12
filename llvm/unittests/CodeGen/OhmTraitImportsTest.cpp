@@ -272,7 +272,8 @@ TEST(OhmTraitImports, RequiresUnambiguousDirectImport) {
 }
 
 #if defined(__linux__) && defined(__x86_64__) && defined(LLVM_NATIVE_TARGET)
-static bool emit(StringRef IR, Bytes &Object, bool DataSections = false) {
+static bool emit(StringRef IR, Bytes &Object, bool DataSections = false,
+                 bool FunctionSections = false) {
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter())
     return false;
   LLVMContext C;
@@ -285,6 +286,7 @@ static bool emit(StringRef IR, Bytes &Object, bool DataSections = false) {
     return false;
   TargetOptions Options;
   Options.DataSections = DataSections;
+  Options.FunctionSections = FunctionSections;
   std::unique_ptr<TargetMachine> TM(Target->createTargetMachine(
       M->getTargetTriple(), "x86-64", "", Options, Reloc::PIC_));
   if (!TM)
@@ -417,6 +419,91 @@ TEST(OhmTraitImports, RequiresFullyInlinedLocalMethod) {
   Before[Pos + 11] = '!';
   EXPECT_FALSE(ohm::rebindTraitImports(bytes(Before), bytes(Old), bytes(Next),
                                        Out));
+}
+
+static std::string withAccessor(char Line, StringRef Store = "") {
+  auto IR = withLines(Name, 80, 'a');
+  IR += R"(
+@anon.0 = private unnamed_addr constant [6 x i8] c"src.rs", align 1
+@anon.1 = private unnamed_addr constant <{ ptr, [12 x i8], [4 x i8] }> <{ ptr @anon.0, [12 x i8] c"\06\00\00\00\00\00\00\00A\00\00\00", [4 x i8] undef }>, align 8
+@table = private unnamed_addr constant <{ ptr }> <{ ptr @_Rgetter }>, align 8
+@global = internal global ptr null
+declare noalias ptr @_Rallocate(i64)
+define internal ptr @_Rgetter() unnamed_addr {
+  ret ptr @anon.1
+}
+define ptr @_Rmaker() {
+  %slot = alloca ptr
+  %owner = call ptr @_Rallocate(i64 8)
+  store ptr %owner, ptr %slot
+  %addr = load ptr, ptr %slot
+  store ptr @table, ptr %addr
+  ret ptr %addr
+}
+)";
+  IR[IR.find(R"(A\00\00\00)")] = Line;
+  IR.insert(IR.find("  ret ptr %addr"), Store.str());
+  return IR;
+}
+
+TEST(OhmTraitImports, BindsOnlyTheCompleteGetter) {
+  auto Before = withAccessor('A');
+  auto After = withAccessor('B');
+  Bytes Key, Old, NextKey, Next, Object, Fresh, Out;
+  ASSERT_TRUE(snapshot(Before, Key, Old));
+  ASSERT_TRUE(snapshot(After, NextKey, Next));
+  ASSERT_EQ(Key, NextKey);
+  ASSERT_NE(Old, Next);
+  ASSERT_TRUE(emit(Before, Object, true, true));
+  ASSERT_TRUE(emit(After, Fresh, true, true));
+  ASSERT_NE(Object, Fresh);
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Object), bytes(Old), bytes(Next),
+                                      Out));
+  EXPECT_EQ(Fresh, Out);
+  Out.clear();
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Fresh), bytes(Next), bytes(Old),
+                                      Out));
+  EXPECT_EQ(Object, Out);
+
+  Bytes Flat;
+  ASSERT_TRUE(emit(Before, Flat, true));
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Flat), bytes(Old), bytes(Next),
+                                       Out));
+  auto Pos = bytes(Object).find(StringRef("\x48\x8d\x05\0\0\0\0\xc3", 8));
+  ASSERT_NE(Pos, StringRef::npos);
+  Object[Pos + 7] = '\0';
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Object), bytes(Old), bytes(Next),
+                                       Out));
+}
+
+TEST(OhmTraitImports, KeepsPotentiallyFoldedAccessorLinesExact) {
+  for (StringRef Extra : {
+           "  store ptr %addr, ptr @global\n",
+           "  %f = load ptr, ptr @table\n  %x = call ptr %f()\n",
+           "  %f = load ptr, ptr %addr\n  %g = load ptr, ptr %f\n"
+           "  %x = call ptr %g()\n",
+           "  call void @_Rpublish(ptr %addr)\n"}) {
+    Bytes Before, After;
+    auto Example = [&](char Line) {
+      return withAccessor(Line, Extra) +
+             "define internal void @_Rpublish(ptr %p) {\n"
+             "  store ptr %p, ptr @global\n  ret void\n}\n";
+    };
+    ASSERT_TRUE(signature(Example('A'), Before));
+    ASSERT_TRUE(signature(Example('B'), After));
+    EXPECT_NE(Before, After);
+  }
+  Bytes Before, After;
+  auto Alias = [](char Line) {
+    auto IR = withAccessor(Line);
+    constexpr StringLiteral Alloc("declare noalias ptr @_Rallocate(i64)");
+    IR.replace(IR.find(Alloc.str()), Alloc.size(),
+               "define internal ptr @_Rallocate(i64 %n) { ret ptr @global }");
+    return IR;
+  };
+  ASSERT_TRUE(signature(Alias('A'), Before));
+  ASSERT_TRUE(signature(Alias('B'), After));
+  EXPECT_NE(Before, After);
 }
 
 static std::string withStatic(StringRef Symbol, unsigned Open,
