@@ -11,6 +11,7 @@
 
 #include "ValueEnumerator.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/DebugInfoMetadata.h"
@@ -39,6 +40,7 @@ class DwarfLineCertificate {
   llvm::BLAKE3 RecordHash;
   llvm::StringRef CompilationDirectory;
   bool Valid = true;
+  llvm::DenseSet<const llvm::DILexicalBlock *> ProjectedColumns;
 
   void flushRecords() {
     RecordHash.update(llvm::ArrayRef(
@@ -175,6 +177,56 @@ public:
     }
     LineRanks.reserve(Visited.size() / 4);
     return Valid;
+  }
+
+  // A lexical block's opening brace is not a line-program location, but
+  // DILocation::getMergedLocation can select it when merging locations
+  // across files. Refuse every ancestor of a file transition or wrapper.
+  // A sibling scope can also be matched by coordinate: require an opening
+  // position distinct from every other lexical block and instruction.
+  void findProjectableColumns() {
+    using namespace llvm;
+    DenseMap<uint64_t, const DILexicalBlock *> Positions;
+    DenseSet<const DILexicalBlock *> Excluded;
+    auto Record = [&](unsigned Line, unsigned Column,
+                      const DILexicalBlock *Block) {
+      if (Line && Column) {
+        auto [It, Inserted] =
+            Positions.try_emplace((uint64_t(Line) << 16) | Column, Block);
+        if (!Inserted)
+          It->second = nullptr;
+      }
+    };
+    for (const auto *MD : Visited) {
+      if (const auto *Loc = dyn_cast<DILocation>(MD))
+        Record(Loc->getLine(), Loc->getColumn(), nullptr);
+      auto *Scope = dyn_cast<DILexicalBlockBase>(MD);
+      if (!Scope)
+        continue;
+      auto *Block = dyn_cast<DILexicalBlock>(Scope);
+      if (Block)
+        Record(Block->getLine(), Block->getColumn(), Block);
+      if (Block && Block->getFile() &&
+          Block->getFile() == Block->getScope()->getFile())
+        continue;
+      // The incoming edge itself can observe a coordinate in the parent.
+      for (unsigned Depth = 0; Scope; ++Depth) {
+        if (Depth > 128)
+          return;
+        if (auto *B = dyn_cast<DILexicalBlock>(Scope))
+          Excluded.insert(B);
+        Scope = dyn_cast<DILexicalBlockBase>(Scope->getScope());
+      }
+    }
+    for (auto [Position, Block] : Positions)
+      if (Block && Block->isDistinct() && !Excluded.contains(Block))
+        ProjectedColumns.insert(Block);
+  }
+
+  unsigned lexicalColumn(const llvm::DILexicalBlock *Block) const {
+    // Columns are 16 bit values. Use an out-of-domain marker so a block
+    // previously eligible for projection never aliases an exact record.
+    return ProjectedColumns.contains(Block) ? 1u << 16 : Block->getColumn();
   }
 
   uint32_t file(const File *F) {

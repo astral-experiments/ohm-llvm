@@ -12,6 +12,7 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/ELFTypes.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"
@@ -310,6 +311,125 @@ static bool rebind(ArrayRef<char> Input, StringLiteral Old,
          snapshot(source(Current), NewKey, NewManifest) &&
          ohm::rebindTraitImports(bytes(Input), bytes(Manifest),
                                  bytes(NewManifest), Out);
+}
+
+static std::string withStatic(StringRef Symbol, unsigned Open,
+                              unsigned CallColumn = 4) {
+  auto IR = withLines("consume", 80, 'a');
+  StringRef Old = "declare i32 @consume()";
+  IR.replace(IR.find(Old.str()), Old.size(),
+             ("@" + Symbol + " = external hidden global i32\n"
+              "declare i32 @consume(ptr readonly)").str());
+  Old = "call i32 @consume()";
+  IR.replace(IR.find(Old.str()), Old.size(),
+             ("call i32 @consume(ptr readonly @" + Symbol + ")").str());
+  Old = "line: 80, column: 1, scope: !4";
+  IR.replace(IR.find(Old.str()), Old.size(),
+             ("line: 80, column: " + Twine(CallColumn) + ", scope: !9").str());
+  IR += ("!9 = distinct !DILexicalBlock(scope: !4, file: !3, line: 80, "
+         "column: " + Twine(Open) + ")\n").str();
+  return IR;
+}
+
+constexpr StringLiteral OldStatic("_RNvNtCs1_5types5rules7OLD_KEY");
+constexpr StringLiteral NewStatic("_RNvNtCs1_5types5rules3NEW");
+
+TEST(OhmTraitImports, RebindsDirectStaticArgumentsAndPreservesLocations) {
+  auto Old = withStatic(OldStatic, 40);
+  auto New = withStatic(NewStatic, 36);
+  Bytes Before, Fresh, Rebound, Key, NewKey, Manifest, NewManifest;
+  ASSERT_TRUE(snapshot(Old, Key, Manifest));
+  ASSERT_TRUE(snapshot(New, NewKey, NewManifest));
+  EXPECT_EQ(Key, NewKey);
+  ASSERT_TRUE(emit(Old, Before));
+  ASSERT_TRUE(emit(New, Fresh));
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Before), bytes(Manifest),
+                                      bytes(NewManifest), Rebound));
+  EXPECT_EQ(Fresh, Rebound);
+  Rebound.clear();
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Fresh), bytes(NewManifest),
+                                      bytes(Manifest), Rebound));
+  EXPECT_EQ(Before, Rebound);
+  Bytes Changed, Other;
+  ASSERT_TRUE(signature(withStatic(NewStatic, 36, 8), Changed));
+  EXPECT_NE(Key, Changed);
+  ASSERT_TRUE(signature(withStatic("_RNvNtCs2_5types5rules3NEW", 36), Other));
+  EXPECT_NE(Key, Other);
+}
+
+TEST(OhmTraitImports, RefusesEscapingAndAmbiguousDataSymbols) {
+  auto Old = withStatic(OldStatic, 40);
+  Bytes Key;
+  EXPECT_FALSE(signature(Old + ("@ptr = constant ptr @" + OldStatic + "\n").str(),
+                         Key));
+  EXPECT_FALSE(signature(Old + ("@\"\\01" + OldStatic +
+                                "\" = external global i32\n").str(), Key));
+  std::string Hidden = "external hidden";
+  Old.replace(Old.find(Hidden), Hidden.size(), "external");
+  EXPECT_FALSE(signature(Old, Key));
+}
+
+TEST(OhmTraitImports, KeepsColumnsUsedByLocationMerging) {
+  auto Nested = [](StringRef Symbol, unsigned Column) {
+    auto IR = withStatic(Symbol, Column);
+    std::string Scope = "line: 80, column: 4, scope: !9";
+    IR.replace(IR.find(Scope), Scope.size(), "line: 80, column: 4, scope: !11");
+    IR += "!10 = !DIFile(filename: \"macro.rs\", directory: \"/test\")\n"
+          "!11 = distinct !DILexicalBlock(scope: !9, file: !10, line: 1, "
+          "column: 1)\n";
+    return IR;
+  };
+  Bytes Old, New, Collision, Unique;
+  ASSERT_TRUE(signature(Nested(OldStatic, 40), Old));
+  ASSERT_TRUE(signature(Nested(NewStatic, 36), New));
+  EXPECT_NE(Old, New);
+  ASSERT_TRUE(signature(withStatic(OldStatic, 40, 40), Collision));
+  ASSERT_TRUE(signature(withStatic(NewStatic, 36, 40), Unique));
+  EXPECT_NE(Collision, Unique);
+}
+
+TEST(OhmTraitImports, RejectsOverlappingOrNonAddressRelocations) {
+  auto Old = withStatic(OldStatic, 40);
+  auto New = withStatic(NewStatic, 36);
+  Bytes Before, Key, NewKey, Manifest, NewManifest;
+  ASSERT_TRUE(snapshot(Old, Key, Manifest));
+  ASSERT_TRUE(snapshot(New, NewKey, NewManifest));
+  ASSERT_TRUE(emit(Old, Before));
+  auto Accept = [&](const Bytes &Object) {
+    Bytes Result;
+    return ohm::rebindTraitImports(bytes(Object), bytes(Manifest),
+                                    bytes(NewManifest), Result);
+  };
+  ASSERT_TRUE(Accept(Before));
+  using Header = object::ELF64LE::Ehdr;
+  using Section = object::ELF64LE::Shdr;
+  using Relocation = object::ELF64LE::Rela;
+  Header H;
+  memcpy(&H, Before.data(), sizeof(H));
+  SmallVector<Section> Sec(H.e_shnum);
+  memcpy(Sec.data(), Before.data() + H.e_shoff, Sec.size() * sizeof(Section));
+  for (const Section &S : Sec) {
+    if (S.sh_type != ELF::SHT_RELA || S.sh_size != 2 * sizeof(Relocation) ||
+        !(Sec[S.sh_info].sh_flags & ELF::SHF_EXECINSTR))
+      continue;
+    Relocation R[2];
+    memcpy(R, Before.data() + S.sh_offset, sizeof(R));
+    ASSERT_EQ(R[0].getType(false), ELF::R_X86_64_PC32);
+    ASSERT_GE(R[0].r_offset, 3u);
+    auto Code = Sec[S.sh_info].sh_offset + R[0].r_offset;
+    Bytes Changed = Before;
+    Changed[Code - 2] = 0;
+    EXPECT_FALSE(Accept(Changed));
+    Changed = Before;
+    Changed[Code + 2] = 1;
+    EXPECT_FALSE(Accept(Changed));
+    Changed = Before;
+    R[1].r_offset = R[0].r_offset + 3;
+    memcpy(Changed.data() + S.sh_offset, R, sizeof(R));
+    EXPECT_FALSE(Accept(Changed));
+    return;
+  }
+  FAIL() << "Missing address and call relocation pair";
 }
 
 TEST(OhmTraitImports, RebasesLinesWithEmptyImportRoster) {
