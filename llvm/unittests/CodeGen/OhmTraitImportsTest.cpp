@@ -390,6 +390,55 @@ TEST(OhmTraitImports, KeepsColumnsUsedByLocationMerging) {
   EXPECT_NE(Collision, Unique);
 }
 
+TEST(OhmTraitImports, ChecksLexicalColumnsAcrossUnrelatedLineEdits) {
+  auto Input = [](unsigned Column, unsigned Line, char Checksum) {
+    auto IR = withStatic(OldStatic, Column);
+    IR += ("define i32 @other() !dbg !11 {\n"
+           "  ret i32 0, !dbg !12\n}\n"
+           "!10 = !DIFile(filename: \"other.rs\", directory: \"/test\", "
+           "checksumkind: CSK_MD5, checksum: \"" +
+           std::string(32, Checksum) +
+           "\")\n"
+           "!11 = distinct !DISubprogram(name: \"other\", scope: !10, file: !10, "
+           "line: 1, type: !5, scopeLine: 1, spFlags: DISPFlagDefinition | "
+           "DISPFlagOptimized, unit: !0)\n"
+           "!12 = !DILocation(line: " +
+           Twine(Line) + ", column: 40, scope: !11)\n").str();
+    return IR;
+  };
+  // The instruction in other.rs shares 80:40 with the lexical block in
+  // lib.rs before the edit. Its line moves, but the brace stays at 80:40.
+  auto Old = Input(40, 80, 'c');
+  auto New = Input(40, 90, 'b');
+  Bytes Key, NewKey, OldProof, NewProof, Before, Fresh, Result;
+  ASSERT_TRUE(snapshot(Old, Key, OldProof));
+  ASSERT_TRUE(snapshot(New, NewKey, NewProof));
+  ASSERT_EQ(Key, NewKey);
+  ASSERT_TRUE(emit(Old, Before));
+  ASSERT_TRUE(emit(New, Fresh));
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Before), bytes(OldProof),
+                                      bytes(NewProof), Result));
+  EXPECT_EQ(Result, Fresh);
+  Result.clear();
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Fresh), bytes(NewProof),
+                                      bytes(OldProof), Result));
+  EXPECT_EQ(Result, Before);
+
+  // Lookup also finds a donor when the column changes, but a collision in
+  // either input must still prevent reuse, even across files.
+  auto Moved = Input(36, 90, 'b');
+  Bytes MovedKey, MovedProof, Changed;
+  ASSERT_TRUE(snapshot(Moved, MovedKey, MovedProof));
+  ASSERT_EQ(Key, MovedKey);
+  ASSERT_TRUE(emit(Moved, Changed));
+  Result.clear();
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Before), bytes(OldProof),
+                                       bytes(MovedProof), Result));
+  Result.clear();
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Changed), bytes(MovedProof),
+                                       bytes(OldProof), Result));
+}
+
 TEST(OhmTraitImports, RejectsOverlappingOrNonAddressRelocations) {
   auto Old = withStatic(OldStatic, 40);
   auto New = withStatic(NewStatic, 36);
