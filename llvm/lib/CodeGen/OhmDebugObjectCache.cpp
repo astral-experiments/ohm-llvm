@@ -118,8 +118,10 @@ std::string llvm::ohm::workspaceObjectCommand(StringRef Command) {
     } else if (Args[I - 1] == "--extern") {
       auto [Alias, Path] = A.split('=');
       auto [Dir, File] = Path.rsplit('/');
-      if (Alias.empty() || !File.consume_front("lib") ||
-          !File.consume_back(".rmeta"))
+      // The preceding --extern can itself be a value, e.g. the
+      // directory in "-L --extern". Never mask a joined option.
+      if (Alias.empty() || Alias.starts_with("-") ||
+          !File.consume_front("lib") || !File.consume_back(".rmeta"))
         continue;
       auto [Name, Suffix] = File.rsplit('-');
       auto Dep = workspaceID(Dir, Prefix);

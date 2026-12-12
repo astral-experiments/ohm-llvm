@@ -483,6 +483,17 @@ TEST(OhmDebugObjectCache, WorkspaceArtifactPaths) {
   EXPECT_NE(Old, llvm::ohm::workspaceObjectCommand(
                      Command(B, A, "--extern|new=" + Transitive +
                                        "/libnew-" + B + ".rmeta|")));
+  // A search directory named --extern does not turn the next option
+  // into a crate alias, even if its value looks like workspace metadata.
+  for (StringRef Opt : {"-Cmetadata=", "-Clink-arg=", "-Lnative="}) {
+    auto Joined = [&](const std::string &ID) {
+      std::string Path = "/target/build/workspaces/context/dep/" + ID +
+                         "/out/libdep-" + ID + ".rmeta";
+      return llvm::ohm::workspaceObjectCommand(
+          Command(A, B, "-L|--extern|" + Opt.str() + Path));
+    };
+    EXPECT_NE(Joined(A), Joined(B));
+  }
   auto WrongSuffix = Command(A, B);
   WrongSuffix.replace(WrongSuffix.rfind(B), B.size(), A);
   EXPECT_NE(Old, llvm::ohm::workspaceObjectCommand(WrongSuffix));
