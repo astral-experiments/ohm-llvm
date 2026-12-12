@@ -35,5 +35,16 @@ LLVM_ABI llvm::Expected<SourceMap> parseSourceMap(llvm::StringRef Json);
 /// The caller authenticates the old object, map and machine-code equivalence.
 LLVM_ABI llvm::Expected<RebasedObject> rebaseDwarf4(llvm::MemoryBufferRef Old,
                                                     const SourceMap &Map);
+/// Witness for a direct aggregate call moved to a continuation line.
+struct CallContinuation {
+  std::string Path;
+  unsigned OldLine, OldCall, OldRead;
+  unsigned NewLine, NewCall, NewRead;
+};
+
+LLVM_ABI llvm::Expected<RebasedObject>
+rebaseDwarf4WithContinuation(llvm::MemoryBufferRef Old, const SourceMap &Map,
+                             const CallContinuation *Split);
+
 } // namespace llvm::ohm
 #endif

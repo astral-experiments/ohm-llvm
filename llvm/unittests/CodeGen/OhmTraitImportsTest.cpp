@@ -272,7 +272,7 @@ TEST(OhmTraitImports, RequiresUnambiguousDirectImport) {
 }
 
 #if defined(__linux__) && defined(__x86_64__) && defined(LLVM_NATIVE_TARGET)
-static bool emit(StringRef IR, Bytes &Object) {
+static bool emit(StringRef IR, Bytes &Object, bool DataSections = false) {
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter())
     return false;
   LLVMContext C;
@@ -283,8 +283,10 @@ static bool emit(StringRef IR, Bytes &Object) {
   auto *Target = TargetRegistry::lookupTarget(M->getTargetTriple(), Error);
   if (!Target)
     return false;
+  TargetOptions Options;
+  Options.DataSections = DataSections;
   std::unique_ptr<TargetMachine> TM(Target->createTargetMachine(
-      M->getTargetTriple(), "x86-64", "", TargetOptions(), Reloc::PIC_));
+      M->getTargetTriple(), "x86-64", "", Options, Reloc::PIC_));
   if (!TM)
     return false;
   M->setDataLayout(TM->createDataLayout());
@@ -430,6 +432,188 @@ TEST(OhmTraitImports, RejectsOverlappingOrNonAddressRelocations) {
     return;
   }
   FAIL() << "Missing address and call relocation pair";
+}
+
+TEST(OhmTraitImports, RecognizesAdjacentGOTDisplacements) {
+  auto Pair = [](StringRef Name) {
+    auto IR = withStatic(Name, 40);
+    IR.insert(IR.find("%v = call"), "call void @previous()\n  ");
+    return IR + "declare void @previous() nonlazybind\n";
+  };
+  auto Old = Pair(OldStatic);
+  Bytes Before, Key, NewKey, Manifest, NewManifest;
+  ASSERT_TRUE(snapshot(Old, Key, Manifest));
+  ASSERT_TRUE(snapshot(Pair(NewStatic), NewKey, NewManifest));
+  ASSERT_EQ(Key, NewKey);
+  ASSERT_TRUE(emit(Old, Before));
+  using Header = object::ELF64LE::Ehdr;
+  using Section = object::ELF64LE::Shdr;
+  using Relocation = object::ELF64LE::Rela;
+  Header H;
+  memcpy(&H, Before.data(), sizeof(H));
+  SmallVector<Section> Sec(H.e_shnum);
+  memcpy(Sec.data(), Before.data() + H.e_shoff, Sec.size() * sizeof(Section));
+  for (const Section &S : Sec) {
+    if (S.sh_type != ELF::SHT_RELA || S.sh_size != 3 * sizeof(Relocation) ||
+        !(Sec[S.sh_info].sh_flags & ELF::SHF_EXECINSTR))
+      continue;
+    Relocation R[3];
+    memcpy(R, Before.data() + S.sh_offset, sizeof(R));
+    ASSERT_EQ(R[1].getType(false), ELF::R_X86_64_PC32);
+    ASSERT_EQ(R[1].r_offset - R[0].r_offset, 7u);
+    for (unsigned Type : {ELF::R_X86_64_GOTPCREL, ELF::R_X86_64_GOTPCRELX,
+                          ELF::R_X86_64_REX_GOTPCRELX}) {
+      R[0].setType(Type, false);
+      for (unsigned Overlap : {0u, 1u}) {
+        R[0].r_offset = R[1].r_offset - 7 + Overlap;
+        Bytes Object = Before, Result;
+        memcpy(Object.data() + S.sh_offset, R, sizeof(R));
+        EXPECT_EQ(ohm::rebindTraitImports(bytes(Object), bytes(Manifest),
+                                          bytes(NewManifest), Result),
+                  Overlap == 0);
+      }
+    }
+    return;
+  }
+  FAIL() << "Missing adjacent call and address relocations";
+}
+
+static std::string withCaller(bool Moved, bool Split = false) {
+  auto IR = withLines("consume", 80, Moved ? 'b' : 'a');
+  std::string Text =
+      ("@" + (Moved ? NewStatic : OldStatic) +
+       " = external hidden global i32\n"
+       "@path = private unnamed_addr constant [7 x i8] c\"lib.rs\\00\", align "
+       "1\n"
+       "@anon.1 = private unnamed_addr constant <{ptr, [16 x i8]}> "
+       "<{ptr @path, [16 x i8] c\"\\06\\00\\00\\00\\00\\00\\00\\00" +
+       (Moved ? "\\5D" : "\\5B") +
+       "\\00\\00\\00\\07\\00\\00\\00\"}>, align 8\n"
+       "declare void @consume(ptr sret(i64), ptr readonly)\n"
+       "declare i32 @_Routput(ptr readonly)\n"
+       "define i32 @caller() !dbg !4 {\n"
+       "  %buf = alloca i64, align 8\n"
+       "  call void @consume(ptr sret(i64) %buf, ptr readonly @" +
+       (Moved ? NewStatic : OldStatic) +
+       "), !dbg !10\n"
+       "  %v = load i64, ptr %buf, align 8, !dbg !11\n"
+       "  %test = icmp eq i64 %v, 0, !dbg !11\n"
+       "  br i1 %test, label %yes, label %no, !dbg !12\n"
+       "yes:\n"
+       "  %r = call i32 @_Routput(ptr readonly @anon.1), !dbg !13\n"
+       "  ret i32 %r, !dbg !14\n"
+       "no:\n"
+       "  ret i32 1, !dbg !14\n}\n")
+          .str();
+  auto Begin = IR.find("declare");
+  IR.replace(Begin, IR.find("!llvm.dbg.cu") - Begin, Text);
+  unsigned Line = Split ? 81 : 80;
+  return (IR + "!9 = distinct !DILexicalBlock(scope: !4, file: !3, line: " +
+          Twine(Split ? 82 : 80) +
+          ", column: 63)\n"
+          "!10 = !DILocation(line: " +
+          Twine(Line) + ", column: " + Twine(Split ? 30 : 39) +
+          ", scope: !9)\n"
+          "!11 = !DILocation(line: " +
+          Twine(Line) + ", column: " + Twine(Split ? 22 : 31) +
+          ", scope: !9)\n"
+          "!12 = !DILocation(line: 80, column: 7, scope: !9)\n"
+          "!13 = !DILocation(line: 80, column: 9, scope: !9)\n"
+          "!14 = !DILocation(line: " +
+          Twine(Moved ? 93 : 91) + ", column: 7, scope: !9)\n")
+      .str();
+}
+
+TEST(OhmTraitImports, RelocatesOnlyVerifiedCallerRecords) {
+  auto Old = withCaller(false);
+  auto New = withCaller(true);
+  Bytes Before, Fresh, Output, Key, NewKey, Manifest, NewManifest;
+  ASSERT_TRUE(snapshot(Old, Key, Manifest));
+  ASSERT_TRUE(snapshot(New, NewKey, NewManifest));
+  ASSERT_EQ(Key, NewKey);
+  ASSERT_TRUE(emit(Old, Before, true));
+  ASSERT_TRUE(emit(New, Fresh, true));
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Before), bytes(Manifest),
+                                      bytes(NewManifest), Output));
+  EXPECT_EQ(Output, Fresh);
+  auto Record = bytes(Before).find(
+      StringRef("\x06\0\0\0\0\0\0\0\x5b\0\0\0\x07\0\0\0", 16));
+  ASSERT_NE(Record, StringRef::npos);
+  for (unsigned Offset : {0u, 8u, 12u}) {
+    auto Corrupt = Before;
+    Corrupt[Record + Offset] ^= 1;
+    EXPECT_FALSE(ohm::rebindTraitImports(bytes(Corrupt), bytes(Manifest),
+                                         bytes(NewManifest), Output));
+  }
+}
+
+TEST(OhmTraitImports, RejectsRetainedUnusedCallerRecords) {
+  auto Unused = [](bool Moved) {
+    std::string IR = withCaller(Moved);
+    StringRef Decl = "declare i32 @_Routput(ptr readonly)";
+    IR.replace(IR.find(Decl.str()), Decl.size(),
+               "define internal i32 @_Routput(ptr readonly %unused) "
+               "noinline optnone { ret i32 9 }");
+    return IR;
+  };
+  auto Old = Unused(false);
+  auto New = Unused(true);
+  Bytes Before, Fresh, Output, Key, NewKey, Manifest, NewManifest;
+  ASSERT_TRUE(snapshot(Old, Key, Manifest));
+  ASSERT_TRUE(snapshot(New, NewKey, NewManifest));
+  ASSERT_EQ(Key, NewKey);
+  ASSERT_TRUE(emit(Old, Before));
+  ASSERT_TRUE(emit(New, Fresh));
+  ASSERT_NE(Before, Fresh);
+  ASSERT_NE(bytes(Before).find(
+                StringRef("\x06\0\0\0\0\0\0\0\x5b\0\0\0\x07\0\0\0", 16)),
+            StringRef::npos);
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Before), bytes(Manifest),
+                                       bytes(NewManifest), Output));
+}
+
+TEST(OhmTraitImports, RefusesReadOrAliasedCallerLocations) {
+  auto Escape = [](bool Changed) {
+    return withCaller(Changed) + "@escape = constant ptr @anon.1\n";
+  };
+  Bytes A, B;
+  ASSERT_TRUE(signature(Escape(false), A));
+  ASSERT_TRUE(signature(Escape(true), B));
+  EXPECT_NE(A, B);
+}
+
+TEST(OhmTraitImports, DistinguishesContinuationBranches) {
+  Bytes A, B, C;
+  auto Split = withCaller(true, true);
+  ASSERT_TRUE(signature(withCaller(false), A));
+  ASSERT_TRUE(signature(Split, B));
+  EXPECT_EQ(A, B);
+  auto Pos = Split.find("label %no, !dbg !12");
+  ASSERT_NE(Pos, std::string::npos);
+  Split.replace(Pos, 19, "label %no, !dbg !11");
+  ASSERT_TRUE(signature(Split, C));
+  EXPECT_NE(A, C);
+}
+
+TEST(OhmTraitImports, PreservesExactCallerRecordsForOtherOwners) {
+  for (StringRef Extra :
+       {"@alias = constant ptr @path\n",
+        "@twin = private unnamed_addr constant [7 x i8] c\"lib.rs\\00\", align "
+        "1\n",
+        "@opaque = private unnamed_addr constant { ptr, i64, i32, i32 } "
+        "{ ptr @path, i64 6, i32 91, i32 7 }, align 8\n"}) {
+    Bytes A, B, Exact;
+    std::string Before = withCaller(false);
+    ASSERT_TRUE(signature(Before + Extra.str(), A));
+    ASSERT_TRUE(signature(withCaller(true) + Extra.str(), B));
+    EXPECT_NE(A, B);
+    Before.replace(Before.find(OldStatic.str()), OldStatic.size(),
+                   NewStatic.str());
+    Before.replace(Before.find(OldStatic.str()), OldStatic.size(),
+                   NewStatic.str());
+    ASSERT_TRUE(signature(Before + Extra.str(), Exact));
+    EXPECT_EQ(A, Exact);
+  }
 }
 
 TEST(OhmTraitImports, RebasesLinesWithEmptyImportRoster) {
