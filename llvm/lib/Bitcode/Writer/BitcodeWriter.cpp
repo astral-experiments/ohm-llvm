@@ -5859,6 +5859,13 @@ bool llvm::writeDebugObjectBitcode(const Module &M,
                                          {});
 }
 
+bool llvm::writeProjectedOptimizerInput(
+    const Module &M, SmallVectorImpl<char> &Buffer,
+    function_ref<StringRef(const Function &)> Name) {
+  return BitcodeWriter::writeObjectInput(M, Buffer, nullptr,
+                                         /*AllowMachineOnlyUses=*/false, Name);
+}
+
 bool llvm::writeProjectedMachineInput(
     const Module &M, SmallVectorImpl<char> &Buffer,
     function_ref<StringRef(const Function &)> Name) {

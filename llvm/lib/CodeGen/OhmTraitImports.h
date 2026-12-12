@@ -29,6 +29,12 @@ bool writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
                                SmallVectorImpl<char> &Manifest,
                                function_ref<bool(StringRef)> ShouldProbe = {});
 
+/// Match only direct generic providers. Require a closed optimizer input
+/// and separately authenticate the original spellings in Imports.
+bool writeProviderOptimizerSignature(const Module &M,
+                                     SmallVectorImpl<char> &Key,
+                                     SmallVectorImpl<char> &Imports);
+
 /// Match external generic trait imports whose only variation is the Rust
 /// impl ordinal. The caller separately binds the exact names in Imports.
 bool writeMachineImportSignature(const Module &M, SmallVectorImpl<char> &Key,

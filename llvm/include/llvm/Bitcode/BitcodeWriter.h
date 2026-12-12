@@ -43,6 +43,12 @@ LLVM_ABI bool writeProjectedDwarfLineCertificate(
     const Module &M, raw_ostream &Out,
     function_ref<StringRef(const Function &)> GetName, bool OmitAsmLocations);
 
+/// Serialize a closed optimizer input projecting only declaration spellings.
+/// All optimizer use ordering restrictions still apply.
+LLVM_ABI bool writeProjectedOptimizerInput(
+    const Module &M, SmallVectorImpl<char> &Bytes,
+    function_ref<StringRef(const Function &)> Name);
+
 /// Serialize a machine input, projecting the names of external declarations.
 /// The caller must bind each projected import separately before replay.
 LLVM_ABI bool writeProjectedMachineInput(
@@ -55,6 +61,9 @@ LLVM_ABI bool writeProjectedDwarfImportCertificate(
     function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations);
 
 class BitcodeWriter {
+  friend bool writeProjectedOptimizerInput(
+      const Module &, SmallVectorImpl<char> &,
+      function_ref<StringRef(const Function &)>);
   friend bool writeProjectedMachineInput(
       const Module &, SmallVectorImpl<char> &,
       function_ref<StringRef(const Function &)>);

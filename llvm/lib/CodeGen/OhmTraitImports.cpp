@@ -640,6 +640,21 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
       StringRef(Rebased->Bytes.data(), Rebased->Bytes.size()), Renames, Output);
 }
 
+// A shared monomorphization can move between crates after an edit, even
+// when the call and its concrete type stay the same. Accept the v0 path
+// of a free function with a single argument T<U>, where T and U are both
+// nominal paths. Keep that entire path in the key and put only the final
+// instantiating crate in the binding. Reject additional types or suffixes.
+static StringRef genericProviderPath(StringRef Name) {
+  StringRef S = Name;
+  if (!S.consume_front("_RINv") || !consumeTypePath(S) ||
+      !consumeIdentifier(S) || !S.consume_front("I") ||
+      !consumeTypePath(S) || !consumeTypePath(S) || !S.consume_front("EE"))
+    return {};
+  StringRef Path = Name.drop_back(S.size());
+  return consumeCrate(S) && S.empty() ? Path : StringRef();
+}
+
 // A monomorphic receiver and trait, with a single nominal method type
 // argument. Both the receiver's module and the instantiating crate must
 // refer to the same local path. Erase only the impl ordinal and the two
@@ -647,7 +662,7 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
 static StringRef genericImportPath(StringRef Name, SmallVectorImpl<char> &Out) {
   StringRef S = Name;
   if (!S.consume_front("_RINvXs"))
-    return {};
+    return genericProviderPath(Name);
   StringRef Ordinal = S.take_while(isAlnum);
   if (Ordinal.size() > 10 || (Ordinal.size() > 1 && Ordinal.front() == '0'))
     return {};
@@ -677,9 +692,9 @@ static StringRef genericImportPath(StringRef Name, SmallVectorImpl<char> &Out) {
   return StringRef(Out.data(), Out.size());
 }
 
-bool ohm::writeMachineImportSignature(const Module &M,
-                                      SmallVectorImpl<char> &Key,
-                                      SmallVectorImpl<char> &Imports) {
+static bool writeImportSignature(const Module &M, SmallVectorImpl<char> &Key,
+                                 SmallVectorImpl<char> &Imports,
+                                 bool BeforeOptimization) {
   if (M.getNamedMetadata("llvm.dbg.cu") || !M.getModuleInlineAsm().empty() ||
       !M.alias_empty() || !M.ifunc_empty())
     return false;
@@ -698,7 +713,9 @@ bool ohm::writeMachineImportSignature(const Module &M,
       continue;
     }
     Storage.clear();
-    StringRef Path = genericImportPath(F.getName(), Storage);
+    StringRef Path = BeforeOptimization
+                         ? genericProviderPath(F.getName())
+                         : genericImportPath(F.getName(), Storage);
     if (Path.empty() || !isDirectImport(F))
       continue;
     // The assembler drops the LLVM name escape, so reject the other
@@ -713,10 +730,24 @@ bool ohm::writeMachineImportSignature(const Module &M,
   }
   if (Project.empty() || Imports.size() > (1u << 20))
     return false;
-  return writeProjectedMachineInput(M, Key, [&](const Function &F) {
+  auto GetName = [&](const Function &F) {
     auto It = Project.find(&F);
     return It == Project.end() ? F.getName() : It->second;
-  });
+  };
+  return BeforeOptimization ? writeProjectedOptimizerInput(M, Key, GetName)
+                            : writeProjectedMachineInput(M, Key, GetName);
+}
+
+bool ohm::writeProviderOptimizerSignature(const Module &M,
+                                          SmallVectorImpl<char> &Key,
+                                          SmallVectorImpl<char> &Imports) {
+  return writeImportSignature(M, Key, Imports, /*BeforeOptimization=*/true);
+}
+
+bool ohm::writeMachineImportSignature(const Module &M,
+                                      SmallVectorImpl<char> &Key,
+                                      SmallVectorImpl<char> &Imports) {
+  return writeImportSignature(M, Key, Imports, /*BeforeOptimization=*/false);
 }
 
 bool ohm::rebindMachineImports(StringRef Object, StringRef Old,

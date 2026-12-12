@@ -584,6 +584,78 @@ TEST(OhmTraitImports, RebindsOnlyTheGenericImplOrdinal) {
                                          bytes(OtherNames), Rebound));
 }
 
+TEST(OhmTraitImports, RequiresClosedOptimizerInputForProviders) {
+  constexpr StringLiteral Path =
+      "_RINvNtCs1_4core3ptr9drop_glueINtNtCs2_5alloc3vec3VecNtCs3_4demo4ItemEE";
+  auto First = (Path + "Cs4_3one").str();
+  auto Next = (Path + "Cs5_6second").str();
+  auto Sign = [](StringRef IR, Bytes &Key, Bytes &Names) {
+    LLVMContext C;
+    auto M = read(C, IR);
+    return M && ohm::writeProviderOptimizerSignature(*M, Key, Names);
+  };
+  Bytes Key, Names, Other, OtherNames, Changed, SameNames;
+  ASSERT_TRUE(Sign(machineIR(First), Key, Names));
+  ASSERT_TRUE(Sign(machineIR(Next), Other, OtherNames));
+  EXPECT_EQ(Key, Other);
+  EXPECT_NE(Names, OtherNames);
+  ASSERT_TRUE(Sign(machineIR(First, 5), Changed, SameNames));
+  EXPECT_NE(Key, Changed);
+  EXPECT_EQ(Names, SameNames);
+  Bytes K, N;
+  EXPECT_FALSE(Sign(machineIR(ShortImpl), K, N));
+  EXPECT_FALSE(Sign(machineIR(First) + "@addr = global ptr @" + First + "\n",
+                    K, N));
+  auto IR = machineIR(First) + R"(
+    declare void @llvm.experimental.noalias.scope.decl(metadata)
+    define void @f() {
+      call void @llvm.experimental.noalias.scope.decl(metadata !2)
+      call void @llvm.experimental.noalias.scope.decl(metadata !2)
+      ret void
+    }
+    !0 = distinct !{!0, !"domain"}
+    !1 = distinct !{!1, !0, !"scope"}
+    !2 = !{!1}
+  )";
+  Bytes Machine, Imports;
+  ASSERT_TRUE(machineSignature(IR, Machine, Imports));
+  EXPECT_FALSE(Sign(IR, K, N));
+}
+
+TEST(OhmTraitImports, RebindsOnlyTheInstantiatingCrate) {
+  constexpr StringLiteral Path =
+      "_RINvNtCs1_4core3ptr9drop_glueINtNtCs2_5alloc3vec3VecNtCs3_4demo4ItemEE";
+  auto First = (Path + "Cs4_3one").str();
+  auto Next = (Path + "Cs5_6second").str();
+  Bytes Key, Names, Old, OtherKey, OtherNames, Current, Rebound;
+  ASSERT_TRUE(machineSignature(machineIR(First), Key, Names));
+  ASSERT_TRUE(machineSignature(machineIR(Next), OtherKey, OtherNames));
+  EXPECT_EQ(Key, OtherKey);
+  EXPECT_NE(Names, OtherNames);
+  ASSERT_TRUE(emit(machineIR(First), Old));
+  ASSERT_TRUE(emit(machineIR(Next), Current));
+  ASSERT_NE(Old, Current);
+  ASSERT_TRUE(ohm::rebindMachineImports(bytes(Old), bytes(Names),
+                                        bytes(OtherNames), Rebound));
+  EXPECT_EQ(Rebound, Current);
+
+  auto Type = Next;
+  Type.replace(Type.find("Item"), 4, "Node");
+  Bytes Changed, ChangedNames;
+  ASSERT_TRUE(machineSignature(machineIR(Type), Changed, ChangedNames));
+  EXPECT_NE(Key, Changed);
+  EXPECT_FALSE(ohm::rebindMachineImports(bytes(Old), bytes(Names),
+                                         bytes(ChangedNames), Rebound));
+
+  for (auto Suffix : {"", "Cs4_6one", "Cs4_3oneE", "Cs4_3oneCs5_6second"}) {
+    Bytes K, N;
+    EXPECT_FALSE(machineSignature(machineIR((Path + Suffix).str()), K, N));
+  }
+  Bytes K, N;
+  auto Alias = machineIR(First) + "declare i32 @\"\\01" + First + "\"(i32)\n";
+  EXPECT_FALSE(machineSignature(Alias, K, N));
+}
+
 TEST(OhmTraitImports, PreservesImportTypesAndCallAttributes) {
   Bytes Key, Names, Changed, SameNames;
   auto IR = machineIR(ShortImpl);
