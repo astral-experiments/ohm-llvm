@@ -1244,19 +1244,33 @@ static void AddAliasScopeMetadata(CallBase &CB, ValueToValueMapTy &VMap,
   DenseMap<const Argument *, MDNode *> NewScopes;
   MDBuilder MDB(CalledFunc->getContext());
 
-  // Create a new scope domain for this function.
-  MDNode *NewDomain =
-    MDB.createAnonymousAliasScopeDomain(CalledFunc->getName());
+  // An unrelated impl can renumber a Rust method that disappears during
+  // inlining. Its name then survives only in optional scope descriptions,
+  // invalidating an otherwise identical machine input. Drop those labels
+  // for local v0 methods without debug info. Scope and domain identities
+  // still come from fresh distinct nodes for every inlining.
+  const Module &M = *CalledFunc->getParent();
+  const Triple &T = M.getTargetTriple();
+  bool OmitNames = CalledFunc->hasLocalLinkage() &&
+                   CalledFunc->getName().starts_with("_R") &&
+                   T.getArch() == Triple::x86_64 && T.isOSLinux() &&
+                   !M.getNamedMetadata("llvm.dbg.cu") &&
+                   !CalledFunc->getSubprogram() && !CB.getDebugLoc();
+  StringRef Label = OmitNames ? StringRef() : CalledFunc->getName();
+  MDNode *NewDomain = MDB.createAnonymousAliasScopeDomain(Label);
   for (unsigned i = 0, e = NoAliasArgs.size(); i != e; ++i) {
     const Argument *A = NoAliasArgs[i];
 
-    std::string Name = std::string(CalledFunc->getName());
-    if (A->hasName()) {
-      Name += ": %";
-      Name += A->getName();
-    } else {
-      Name += ": argument ";
-      Name += utostr(i);
+    std::string Name;
+    if (!OmitNames) {
+      Name = Label.str();
+      if (A->hasName()) {
+        Name += ": %";
+        Name += A->getName();
+      } else {
+        Name += ": argument ";
+        Name += utostr(i);
+      }
     }
 
     // Note: We always create a new anonymous root here. This is true regardless
