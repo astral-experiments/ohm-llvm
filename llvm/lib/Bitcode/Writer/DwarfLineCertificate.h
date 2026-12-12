@@ -587,14 +587,53 @@ public:
         Sources.try_emplace(F->getFilename(), F);
       }
     }
+    // An instruction outside the expression may share one of its locations.
+    // In that case leave all expression coordinates in the normal line map.
+    if (!Sources.empty())
+      for (auto &F : M)
+        for (auto &BB : F)
+          for (auto &I : BB)
+            if (I.getDebugLoc() && Proposed.contains(I.getDebugLoc().get()) &&
+                !Uses.contains(&I)) {
+              Expressions.clear();
+              Sources.clear();
+            }
+
+    // A caller location can move even when no expression can be split.
+    // Limit this fallback to sparse files whose records each identify a
+    // single, address-only call at the exact position. Require every user
+    // of the filename to have a witness, then apply the usual ownership
+    // and emitted-object checks below.
+    bool Standalone = Sources.empty();
+    DenseSet<const GlobalVariable *> Sites;
+    if (Standalone) {
+      if (!Accessors.empty())
+        return nullptr;
+      for (const auto &G : M.globals()) {
+        if (!G.hasOneUse())
+          continue;
+        auto R = ohm_location::readRecord(G);
+        if (!R || !R->HasColumn || R->File->hasNUsesOrMore(5) ||
+            !ohm_location::addressOnly(G, &M))
+          continue;
+        auto *Call = cast<CallBase>(*G.user_begin());
+        const DILocation *L = Call->getDebugLoc();
+        const File *F = L ? L->getFile() : nullptr;
+        StringRef Tail = R->Tail->getAsString();
+        if (!F || !F->getChecksum() ||
+            F->getDirectory() != CompilationDirectory ||
+            F->getFilename() != R->Path || sys::path::is_absolute(R->Path) ||
+            L->getLine() != support::endian::read32le(Tail.data() + 8) ||
+            L->getColumn() != support::endian::read32le(Tail.data() + 12))
+          continue;
+        Sites.insert(&G);
+        if (Sources.try_emplace(R->Path, F).first->second != F ||
+            Sources.size() > 32)
+          return nullptr;
+      }
+    }
     if (Sources.empty())
       return nullptr;
-    for (auto &F : M)
-      for (auto &BB : F)
-        for (auto &I : BB)
-          if (I.getDebugLoc() && Proposed.contains(I.getDebugLoc().get()) &&
-              !Uses.contains(&I))
-            return nullptr;
     struct Location {
       const GlobalVariable *Global;
       const ConstantDataArray *Tail;
@@ -611,6 +650,13 @@ public:
       if (!R || !R->HasColumn || !G.getInitializer()->hasOneUse() ||
           G.getInitializer()->isUsedByMetadata())
         continue;
+      if (Standalone &&
+          (!Sites.contains(&G) || !all_of(R->File->users(), [&](const User *U) {
+             auto *Init = dyn_cast<ConstantStruct>(U);
+             return Init && Init->hasOneUse() &&
+                    Sites.contains(dyn_cast<GlobalVariable>(*Init->user_begin()));
+           })))
+        continue;
       auto *F = Sources.lookup(R->Path);
       if (!F)
         continue;
@@ -622,7 +668,7 @@ public:
           }))
         continue;
       bool Unused = false;
-      if (!ohm_location::addressOnly(G)) {
+      if (!Standalone && !ohm_location::addressOnly(G)) {
         if (G.use_empty() || !all_of(G.uses(), [](const Use &U) {
               const Function *Callee = nullptr;
               unsigned I;
@@ -773,6 +819,9 @@ public:
                                   : "ohm-line-record-certificate-columns-v2";
     if (Helper)
       Version = "ohm-line-record-certificate-helper-v1";
+    if (Transfers.empty() && !Callers.empty())
+      Version = Helper ? "ohm-line-record-certificate-helper-callers-v1"
+                       : "ohm-line-record-certificate-callers-v1";
     if (!Accessors.empty())
       Version = "ohm-line-record-certificate-accessors-v1";
     Hash.update(llvm::arrayRefFromStringRef(Version));
@@ -835,7 +884,7 @@ public:
           return false;
         Word(Line);
       }
-    } else if (!Transfers.empty() || !Columns.empty()) {
+    } else if (!Transfers.empty() || !Columns.empty() || !Callers.empty()) {
       Word(Transfers.size());
       for (auto Transfer : Transfers)
         for (auto V : Transfer)

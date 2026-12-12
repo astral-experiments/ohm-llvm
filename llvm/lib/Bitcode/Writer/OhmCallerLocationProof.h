@@ -110,7 +110,7 @@ inline bool passedToCallee(const Use &U, const Function *&F, unsigned &I) {
 
 // Each local argument must be passed unmodified exactly once. Bound the
 // walk so even mutually recursive chains decline the fast path.
-inline bool addressOnly(const GlobalVariable &G) {
+inline bool addressOnly(const GlobalVariable &G, const Module *Scope = nullptr) {
   if (G.use_empty() || G.isUsedByMetadata())
     return false;
   for (const Use &U : G.uses()) {
@@ -120,6 +120,12 @@ inline bool addressOnly(const GlobalVariable &G) {
       unsigned I;
       if (!passedToCallee(*ArgumentUse, F, I))
         return false;
+      if (Scope) {
+        auto *Call = cast<CallBase>(ArgumentUse->getUser());
+        if (!Call->getParent() || !Call->getFunction() ||
+            Call->getFunction()->getParent() != Scope || F->getParent() != Scope)
+          return false;
+      }
       if (F->isDeclaration())
         break;
       if (Depth == 2 || !F->hasLocalLinkage())
