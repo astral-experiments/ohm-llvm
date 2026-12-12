@@ -13,6 +13,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/StringTableBuilder.h"
@@ -206,7 +207,42 @@ static StringRef methodPath(StringRef Name, SmallVectorImpl<char> &Storage) {
   return StringRef(Storage.data(), Storage.size());
 }
 
+// Nominal v0 data symbol with a non-generic module path. The leaf is an
+// ordinary upper-case Rust static identifier. Keep the module path exact.
+static StringRef staticImportPath(StringRef Name) {
+  StringRef Rest = Name;
+  if (!Rest.consume_front("_RNv") || !consumeTypePath(Rest))
+    return {};
+  StringRef Path = Name.drop_back(Rest.size());
+  if (!all_of(Rest, [](char C) {
+        return isDigit(C) || (C >= 'A' && C <= 'Z') || C == '_';
+      }) ||
+      !consumeIdentifier(Rest) || !Rest.empty())
+    return {};
+  return Path;
+}
+
+static bool directDataImport(const GlobalVariable &G) {
+  if (!G.isDeclaration() || !G.hasExternalLinkage() ||
+      !G.hasHiddenVisibility() || G.getAddressSpace() || G.hasComdat() ||
+      G.hasSection() || G.isThreadLocal() || G.isUsedByMetadata() ||
+      G.hasMetadata() || G.use_empty())
+    return false;
+  return all_of(G.uses(), [](const Use &U) {
+    auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (!CB || !CB->isArgOperand(&U) || CB->hasOperandBundles() ||
+        (!isa<CallInst>(CB) && !isa<InvokeInst>(CB)))
+      return false;
+    const auto *Callee = CB->getCalledFunction();
+    return Callee && !Callee->isIntrinsic() && !Callee->isVarArg() &&
+           Callee->getFunctionType() == CB->getFunctionType() &&
+           CB->paramHasAttr(CB->getArgOperandNo(&U), Attribute::ReadOnly);
+  });
+}
+
 static bool sameMethodPath(StringRef Old, StringRef Current) {
+  if (StringRef Path = staticImportPath(Old); !Path.empty())
+    return Path == staticImportPath(Current);
   SmallString<128> A, B;
   StringRef Path = methodPath(Old, A);
   return !Path.empty() && Path == methodPath(Current, B);
@@ -250,7 +286,7 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
     return false;
 
   SmallString<128> Canonical;
-  DenseMap<const Function *, StringRef> Paths;
+  DenseMap<const GlobalObject *, StringRef> Paths;
   StringSet<> Seen;
   for (const Function &F : M) {
     if (!F.isDeclaration())
@@ -270,6 +306,30 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
     Imports.append(F.getName().begin(), F.getName().end());
     Imports.push_back('\0');
   }
+  // Keep separate external data declarations distinct even when they
+  // belong to the same module. The closed bitcode binds each use to
+  // its exact declaration index, including the argument attributes.
+  const auto *Units = M.getNamedMetadata("llvm.dbg.cu");
+  const auto *CU = Units && Units->getNumOperands() == 1
+                       ? dyn_cast<DICompileUnit>(Units->getOperand(0))
+                       : nullptr;
+  bool Lines = CU && CU->getEmissionKind() == DICompileUnit::LineTablesOnly &&
+               !CU->getDebugInfoForProfiling();
+  unsigned Ordinal = 0;
+  for (const GlobalVariable &G : M.globals()) {
+    StringRef Path = staticImportPath(G.getName());
+    if (!Lines || Path.empty() || !directDataImport(G))
+      continue;
+    Canonical.clear();
+    raw_svector_ostream(Canonical) << Path << ".ohm.data." << Ordinal++;
+    auto [It, Unique] = Seen.insert(Canonical);
+    if (!Unique || M.getNamedValue(("\1" + G.getName()).str()) ||
+        M.getNamedValue(Canonical))
+      return false;
+    Paths[&G] = It->getKey();
+    Imports.append(G.getName().begin(), G.getName().end());
+    Imports.push_back('\0');
+  }
   StringRef Roster(Imports.data(), Imports.size());
   if (ShouldProbe ? !ShouldProbe(Roster) : Roster.empty())
     return false;
@@ -284,7 +344,7 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
             return false;
           HasBarrier = true;
         }
-  auto GetName = [&](const Function &F) {
+  auto GetName = [&](const GlobalObject &F) {
     auto It = Paths.find(&F);
     return It != Paths.end() ? It->second : F.getName();
   };
@@ -292,7 +352,7 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
   raw_svector_ostream Stream(Certificate);
   // Rust encodes source spans in !srcloc for inline asm diagnostics. Keep
   // the original locations on the live module, including on a cache miss.
-  if (!writeProjectedDwarfLineCertificate(M, Stream, GetName, HasBarrier))
+  if (!writeProjectedDwarfImportCertificate(M, Stream, GetName, HasBarrier))
     return false;
   CertificateReader Reader{StringRef(Certificate.data(), Certificate.size())};
   StringRef Directory, Digest;
@@ -402,7 +462,7 @@ static bool renameObjectImports(StringRef Object,
     Builder.add(Name);
   }
   SmallVector<StringRef> Names;
-  SmallDenseSet<size_t> Changed;
+  SmallDenseSet<size_t> Changed, DataImports;
   for (auto &S : Symbols) {
     if (S.st_name >= Table.size())
       return false;
@@ -418,6 +478,11 @@ static bool renameObjectImports(StringRef Object,
           (S.st_other != ELF::STV_DEFAULT && S.st_other != ELF::STV_HIDDEN) ||
           !Seen.insert(Name).second)
         return false;
+      if (!staticImportPath(Name).empty()) {
+        if (S.getType() != ELF::STT_NOTYPE || S.st_other != ELF::STV_HIDDEN)
+          return false;
+        DataImports.insert(Names.size());
+      }
       Name = It->second;
       Changed.insert(Names.size());
     }
@@ -430,6 +495,7 @@ static bool renameObjectImports(StringRef Object,
   // Every surviving reference must be an ordinary code relocation. In
   // particular refuse imports that occur as addresses in data or DWARF.
   SmallDenseSet<size_t> Referenced;
+  SmallDenseSet<uint32_t> CodeTargets;
   for (const Section &Rel : Sections) {
     // A COMDAT signature can share the imported function's symbol index.
     // Rebinding it would also change how the linker selects the group.
@@ -443,18 +509,57 @@ static bool renameObjectImports(StringRef Object,
         Rel.sh_size % sizeof(Relocation))
       return false;
     const auto &Target = Sections[Rel.sh_info];
+    bool CheckData = !DataImports.empty() &&
+                     (Target.sh_flags & ELF::SHF_EXECINSTR);
+    // LLVM emits one ordered relocation section per code section. Require
+    // this before relying on the adjacent entries to rule out overlaps.
+    if (CheckData && !CodeTargets.insert(Rel.sh_info).second)
+      return false;
+    uint64_t Previous = 0, Occupied = 0;
     for (size_t Off = 0; Off < Rel.sh_size; Off += sizeof(Relocation)) {
       Relocation R;
       memcpy(&R, Object.data() + Rel.sh_offset + Off, sizeof(R));
       auto Id = R.getSymbol(false);
       if (Id >= Symbols.size())
         return false;
+      if (CheckData) {
+        if ((Off && R.r_offset <= Previous) || R.r_offset < Occupied)
+          return false;
+        Previous = R.r_offset;
+      }
       if (!Changed.contains(Id))
         continue;
       if (Target.sh_type != ELF::SHT_PROGBITS ||
           !(Target.sh_flags & ELF::SHF_EXECINSTR) || Target.sh_size < 4 ||
           R.r_offset > Target.sh_size - 4 || R.r_addend != -4)
         return false;
+      if (DataImports.contains(Id)) {
+        // A hidden data address is materialized with a RIP-relative
+        // LEA, followed by a four-byte PC32 displacement. Refuse calls,
+        // inline data, or another relocation touching the instruction.
+        if (R.getType(false) != ELF::R_X86_64_PC32 || R.r_offset < 3 ||
+            !(Target.sh_flags & ELF::SHF_ALLOC) ||
+            (Target.sh_flags & ELF::SHF_WRITE))
+          return false;
+        auto *Code = reinterpret_cast<const uint8_t *>(
+            Object.data() + Target.sh_offset + R.r_offset - 3);
+        if ((Code[0] != 0x48 && Code[0] != 0x4c) || Code[1] != 0x8d ||
+            (Code[2] & 0xc7) != 0x05 || support::endian::read32le(Code + 3))
+          return false;
+        if (Off) {
+          Relocation Prev;
+          memcpy(&Prev, Object.data() + Rel.sh_offset + Off - sizeof(Prev),
+                 sizeof(Prev));
+          unsigned Type = Prev.getType(false);
+          uint64_t Width = Type == ELF::R_X86_64_PC32 ||
+                                   Type == ELF::R_X86_64_PLT32
+                               ? 4
+                               : 16;
+          if (R.r_offset - Prev.r_offset < 3 + Width)
+            return false;
+        }
+        Occupied = R.r_offset + 4;
+      }
       switch (R.getType(false)) {
       case ELF::R_X86_64_PLT32:
       case ELF::R_X86_64_PC32:
