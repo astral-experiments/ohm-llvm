@@ -42,12 +42,25 @@ LLVM_ABI bool writeProjectedDwarfLineCertificate(
     const Module &M, raw_ostream &Out,
     function_ref<StringRef(const Function &)> GetName, bool OmitAsmLocations);
 
+/// Serialize a machine input, projecting the names of external declarations.
+/// The caller must bind each projected import separately before replay.
+LLVM_ABI bool writeProjectedMachineInput(
+    const Module &M, SmallVectorImpl<char> &Bytes,
+    function_ref<StringRef(const Function &)> Name);
+
 class BitcodeWriter {
+  friend bool writeProjectedMachineInput(
+      const Module &, SmallVectorImpl<char> &,
+      function_ref<StringRef(const Function &)>);
+  static bool writeObjectInput(
+      const Module &, SmallVectorImpl<char> &, DebugObjectSourceMap *, bool,
+      function_ref<StringRef(const Function &)>);
   friend bool writeDebugObjectBitcode(const Module &, SmallVectorImpl<char> &,
                                       DebugObjectSourceMap *, bool);
   void writeModuleImpl(const Module &, bool, const ModuleSummaryIndex *, bool,
                        ModuleHash *, DebugObjectSourceMap *,
-                       MachineUseState *Uses = nullptr);
+                       MachineUseState *Uses = nullptr,
+                       function_ref<StringRef(const Function &)> Name = {});
 
   friend bool writeProjectedDwarfLineCertificate(
       const Module &M, raw_ostream &Out,

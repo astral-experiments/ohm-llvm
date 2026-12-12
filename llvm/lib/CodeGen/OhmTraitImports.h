@@ -29,6 +29,13 @@ bool writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
                                SmallVectorImpl<char> &Manifest,
                                function_ref<bool(StringRef)> ShouldProbe = {});
 
+/// Match external generic trait imports whose only variation is the Rust
+/// impl ordinal. The caller separately binds the exact names in Imports.
+bool writeMachineImportSignature(const Module &M, SmallVectorImpl<char> &Key,
+                                 SmallVectorImpl<char> &Imports);
+bool rebindMachineImports(StringRef Object, StringRef Old, StringRef Current,
+                          SmallVectorImpl<char> &Output);
+
 /// Compare the old and new manifests, rebase DWARF and restore changed imports
 /// in an LLVM-produced ELF object. The caller authenticates the old manifest
 /// together with its object and matches the compiler invocation and target.

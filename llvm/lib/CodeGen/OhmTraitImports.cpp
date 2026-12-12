@@ -534,3 +534,106 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
   return renameObjectImports(
       StringRef(Rebased->Bytes.data(), Rebased->Bytes.size()), Renames, Output);
 }
+
+// A monomorphic receiver and trait, with a single nominal method type
+// argument. Both the receiver's module and the instantiating crate must
+// refer to the same local path. Erase only the impl ordinal and the two
+// offsets that depend on its encoded length.
+static StringRef genericImportPath(StringRef Name, SmallVectorImpl<char> &Out) {
+  StringRef S = Name;
+  if (!S.consume_front("_RINvXs"))
+    return {};
+  StringRef Ordinal = S.take_while(isAlnum);
+  if (Ordinal.size() > 10 || (Ordinal.size() > 1 && Ordinal.front() == '0'))
+    return {};
+  S = S.drop_front(Ordinal.size());
+  if (!S.consume_front("_"))
+    return {};
+  StringRef Module = S;
+  // Offsets are relative to the end of "_R". The module begins at
+  // 6..16 and its crate begins two bytes later, after "Nt".
+  unsigned Offset = Name.size() - S.size() - 2;
+  if (!S.consume_front("Nt") || !consumeCrate(S) || !consumeIdentifier(S))
+    return {};
+  Module = Module.drop_back(S.size());
+  constexpr StringLiteral Digits("0123456789abcdefgh");
+  if (!S.consume_front("NtB") || S.size() < 2 ||
+      S[0] != Digits[Offset - 1] || S[1] != '_')
+    return {};
+  S = S.drop_front(2);
+  StringRef Method = S;
+  if (!consumeIdentifier(S) || !consumeTypePath(S) || !consumeIdentifier(S) ||
+      !consumeTypePath(S) || !S.consume_front("EB") || S.size() != 2 ||
+      S[0] != Digits[Offset + 1] || S[1] != '_')
+    return {};
+  // Without the ordinal these offsets are 4 and 6, encoded as B3_ and B5_.
+  raw_svector_ostream(Out) << "_RINvX" << Module << "NtB3_"
+                           << Method.drop_back(2) << "5_";
+  return StringRef(Out.data(), Out.size());
+}
+
+bool ohm::writeMachineImportSignature(const Module &M,
+                                      SmallVectorImpl<char> &Key,
+                                      SmallVectorImpl<char> &Imports) {
+  if (M.getNamedMetadata("llvm.dbg.cu") || !M.getModuleInlineAsm().empty() ||
+      !M.alias_empty() || !M.ifunc_empty())
+    return false;
+  StringSet<> Stable;
+  DenseMap<const Function *, StringRef> Project;
+  SmallString<128> Storage;
+  for (const Function &F : M) {
+    if (!F.isDeclaration()) {
+      // ordinaryModule already rejects assembly for no-debug objects. Keep
+      // the proof closed if used independently: assembly may refer to an
+      // external symbol without a use in the IR.
+      for (const BasicBlock &BB : F)
+        for (const Instruction &I : BB)
+          if (auto *Call = dyn_cast<CallBase>(&I); Call && Call->isInlineAsm())
+            return false;
+      continue;
+    }
+    Storage.clear();
+    StringRef Path = genericImportPath(F.getName(), Storage);
+    if (Path.empty() || !isDirectImport(F))
+      continue;
+    // The assembler drops the LLVM name escape, so reject the other
+    // spelling as well as any ambiguity in the projected import table.
+    auto [It, Unique] = Stable.insert(Path);
+    if (!Unique || Stable.size() > 256 || M.getNamedValue(Path) ||
+        M.getNamedValue(("\1" + F.getName()).str()))
+      return false;
+    Project[&F] = It->getKey();
+    Imports.append(F.getName().begin(), F.getName().end());
+    Imports.push_back('\0');
+  }
+  if (Project.empty() || Imports.size() > (1u << 20))
+    return false;
+  return writeProjectedMachineInput(M, Key, [&](const Function &F) {
+    auto It = Project.find(&F);
+    return It == Project.end() ? F.getName() : It->second;
+  });
+}
+
+bool ohm::rebindMachineImports(StringRef Object, StringRef Old,
+                               StringRef Current, SmallVectorImpl<char> &Output) {
+  if (Old.empty() || Current.empty() || Old.back() || Current.back())
+    return false;
+  StringMap<StringRef> Renames;
+  while (!Old.empty() && !Current.empty()) {
+    auto [Before, OldTail] = Old.split('\0');
+    auto [After, NewTail] = Current.split('\0');
+    if (Before.empty() || After.empty())
+      return false;
+    if (Before != After) {
+      SmallString<128> A, B;
+      StringRef Path = genericImportPath(Before, A);
+      if (Path.empty() || Path != genericImportPath(After, B) ||
+          !Renames.try_emplace(Before, After).second)
+        return false;
+    }
+    Old = OldTail;
+    Current = NewTail;
+  }
+  return Old.empty() && Current.empty() && !Renames.empty() &&
+         renameObjectImports(Object, Renames, Output);
+}
