@@ -449,3 +449,48 @@ TEST(OhmLocalTraitComparisons, PreservesSymbolsVisibleToAssembly) {
   }
 }
 #endif
+
+#if defined(__linux__) && defined(__x86_64__)
+TEST(OhmDebugObjectCache, WorkspaceArtifactPaths) {
+  auto Command = [](std::string ID, std::string Dep,
+                    std::string Tail = "") {
+    const std::string Base = "/target/build/workspaces/context/";
+    std::string Root = Base + "app/" + ID + "/out";
+    std::string Lib = Base + "dep/" + Dep + "/out";
+    std::string Args = "/bin/rustc|--out-dir|" + Root +
+                       "|-C|extra-filename=-" + ID + "|-L|dependency=" + Lib +
+                       "|--extern|dep=" + Lib + "/libdep-" + Dep + ".rmeta|" +
+                       Tail;
+    std::replace(Args.begin(), Args.end(), '|', '\0');
+    return Args;
+  };
+  const std::string A(16, 'a'), B(16, 'b');
+  auto Old = llvm::ohm::workspaceObjectCommand(Command(A, B));
+  ASSERT_FALSE(Old.empty());
+  EXPECT_EQ(Old, llvm::ohm::workspaceObjectCommand(Command(B, A)));
+  EXPECT_TRUE(llvm::ohm::workspaceObjectCommand(Command("short", A)).empty());
+  EXPECT_TRUE(llvm::ohm::workspaceObjectCommand(
+                  Command(A, B, "--out-dir|/other"))
+                  .empty());
+  EXPECT_TRUE(llvm::ohm::workspaceObjectCommand(
+                  Command(A, B, "-C|extra-filename=-" + A))
+                  .empty());
+  auto WrongSuffix = Command(A, B);
+  WrongSuffix.replace(WrongSuffix.rfind(B), B.size(), A);
+  EXPECT_NE(Old, llvm::ohm::workspaceObjectCommand(WrongSuffix));
+  auto Mismatch = Command(A, B);
+  Mismatch.replace(Mismatch.find(A), A.size(), B);
+  EXPECT_TRUE(llvm::ohm::workspaceObjectCommand(Mismatch).empty());
+
+  for (StringRef Prefix :
+       {"-C|metadata=", "-C|target-cpu=", "-L|native=",
+        "--extern|macro=/target/build/workspaces/context/macro/",
+        "-L|dependency=/target/build/workspaces/another/dep/"}) {
+    auto Suffix = Prefix.starts_with("--extern") ? "/out/libmacro.so" : "/out";
+    EXPECT_NE(llvm::ohm::workspaceObjectCommand(
+                  Command(A, B, Prefix.str() + A + Suffix)),
+              llvm::ohm::workspaceObjectCommand(
+                  Command(B, A, Prefix.str() + B + Suffix)));
+  }
+}
+#endif

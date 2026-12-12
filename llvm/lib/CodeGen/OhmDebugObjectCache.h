@@ -26,6 +26,10 @@ namespace ohm {
 /// the keys for ordinary incremental line-table objects.
 void prepareLocalImplMethods(Module &M);
 
+/// Mask matching Cargo workspace artifact hashes in a validated no-debug
+/// command. An empty result means the command must be used verbatim.
+std::string workspaceObjectCommand(StringRef Command);
+
 struct DebugObjectImage {
   std::string Path;
   uintptr_t Address;
