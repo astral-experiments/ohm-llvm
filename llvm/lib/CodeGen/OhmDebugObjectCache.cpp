@@ -100,12 +100,21 @@ std::string llvm::ohm::workspaceObjectCommand(StringRef Command) {
   };
   Mask(ID);
   Mask(Extra);
+  std::string Compact;
+  size_t Begin = 0;
   for (size_t I = 1; I < Args.size(); ++I) {
     StringRef A = Args[I], Prefix;
     if (Args[I - 1] == "-L" && A.consume_front("dependency=")) {
       auto Dep = workspaceID(A, Prefix);
-      if (!Dep.empty() && Prefix == Context)
-        Mask(Dep);
+      // An added transitive dependency introduces a new search path
+      // even on consumers with the same direct imports. Rustc resolves
+      // these paths before lowering. Keep native and out-of-context
+      // paths exact, and keep the direct imports below.
+      if (I > 1 && !Dep.empty() && Prefix == Context) {
+        size_t End = Args[I - 1].data() - Command.data() - 1;
+        Compact.append(Result, Begin, End - Begin);
+        Begin = Args[I].end() - Command.data();
+      }
     } else if (Args[I - 1] == "--extern") {
       auto [Alias, Path] = A.split('=');
       auto [Dir, File] = Path.rsplit('/');
@@ -120,7 +129,10 @@ std::string llvm::ohm::workspaceObjectCommand(StringRef Command) {
       }
     }
   }
-  return Result;
+  if (!Begin)
+    return Result;
+  Compact.append(Result, Begin, std::string::npos);
+  return Compact;
 }
 
 std::optional<ohm::DebugObjectImageGeneration>
@@ -500,7 +512,7 @@ struct Invocation {
     if (Workspace.empty()) {
       frame(Key, All);
     } else {
-      frame(Key, "ohm-workspace-object-paths-v1");
+      frame(Key, "ohm-workspace-object-paths-v2");
       frame(Key, Workspace);
     }
     frame(Key, Cwd);

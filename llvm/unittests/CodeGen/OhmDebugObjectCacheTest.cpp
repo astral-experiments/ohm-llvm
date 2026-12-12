@@ -475,6 +475,14 @@ TEST(OhmDebugObjectCache, WorkspaceArtifactPaths) {
   EXPECT_TRUE(llvm::ohm::workspaceObjectCommand(
                   Command(A, B, "-C|extra-filename=-" + A))
                   .empty());
+  // A transitive search path may disappear or be added anywhere,
+  // while adding a direct import must still change the key.
+  std::string Transitive = "/target/build/workspaces/context/new/" + B + "/out";
+  EXPECT_EQ(Old, llvm::ohm::workspaceObjectCommand(
+                     Command(B, A, "-L|dependency=" + Transitive + "|")));
+  EXPECT_NE(Old, llvm::ohm::workspaceObjectCommand(
+                     Command(B, A, "--extern|new=" + Transitive +
+                                       "/libnew-" + B + ".rmeta|")));
   auto WrongSuffix = Command(A, B);
   WrongSuffix.replace(WrongSuffix.rfind(B), B.size(), A);
   EXPECT_NE(Old, llvm::ohm::workspaceObjectCommand(WrongSuffix));
