@@ -685,6 +685,8 @@ struct EarlyOrigin {
   std::unique_ptr<TraitOrigin> Trait;
   Module *Input;
   std::string Key;
+  std::string ProviderHint;
+  SmallVector<char, 0> Providers;
   std::string MachineKey;
   DiagnosticObservation Diagnostics;
   std::optional<LeafOrigin> Leaf;
@@ -1365,38 +1367,80 @@ extern "C" int ohm_early_object_begin_v1(LLVMModuleRef Ref,
     event(M.getModuleIdentifier(), "early-bypass", "unrepresented context");
     return 0;
   }
-  SmallVector<char, 0> Input;
-  if (!writeClosedOptimizerInput(M, Input))
-    return 0;
+  SmallVector<char, 0> Input, Providers;
+  bool Projected = ohm::writeProviderOptimizerSignature(M, Input, Providers);
+  if (!Projected) {
+    Input.clear();
+    Providers.clear();
+    if (!writeClosedOptimizerInput(M, Input))
+      return 0;
+  }
   BLAKE3 H;
-  frame(H, "ohm-optimizer-input-v1");
+  frame(H, Projected ? "ohm-optimizer-providers-v1" : "ohm-optimizer-input-v1");
   frame(H, I.Namespace);
   frame(H, machineTarget(M, *reinterpret_cast<TargetMachine *>(TM)));
   frame(H, M.getModuleIdentifier());
   frame(H, StringRef(Input.data(), Input.size()));
   frame(H, StringRef(State.data(), State.size()));
-  auto Key = toHex(H.final(), true);
-  auto Index = readPrivate(joinPath(I.Entries, "llvmcache-" + Key), 136);
-  if (Index) {
+  auto Shape = toHex(H.final(), true);
+  // The hint is untrusted. Bind the complete original roster to this exact
+  // optimizer input and state before following the checked machine index.
+  auto ForNames = [&](StringRef Roster) {
+    BLAKE3 B;
+    frame(B, "ohm-optimizer-binding-v1");
+    frame(B, Shape);
+    frame(B, Roster);
+    return toHex(B.final(), true);
+  };
+  StringRef Names(Providers.data(), Providers.size());
+  auto Key = Projected ? ForNames(Names) : Shape;
+  auto Replay = [&](StringRef Lookup, StringRef Prior) {
+    auto Index =
+        readPrivate(joinPath(I.Entries, ("llvmcache-" + Lookup).str()), 136);
+    if (!Index)
+      return false;
     StringRef R = Index->getBuffer();
-    if (R.consume_front("OHMOPT01") && R.size() == 128) {
-      auto MK = R.drop_front(64);
-      if (llvm::all_of(MK, isHexDigit) &&
-          R.take_front(64) == earlyIndexChecksum(Key, MK)) {
-        if (auto Saved = readPrivate(
-                joinPath(I.Entries, ("llvmcache-" + MK).str()), MaxOrigin)) {
-          auto Object = exactObjectPayload(Saved->getBuffer(), MK);
-          if (!Object.empty() && I.imagesUnchanged() &&
-              writeAtomic(StringRef(Output, Length), {Object}, 0666)) {
-            event(M.getModuleIdentifier(), "early-hit",
-                  "checked native object");
-            return 1;
-          }
-        }
-      }
+    if (!R.consume_front("OHMOPT01") || R.size() != 128)
+      return false;
+    auto MK = R.drop_front(64);
+    if (!llvm::all_of(MK, isHexDigit) ||
+        R.take_front(64) != earlyIndexChecksum(Lookup, MK))
+      return false;
+    auto Saved =
+        readPrivate(joinPath(I.Entries, ("llvmcache-" + MK).str()), MaxOrigin);
+    if (!Saved)
+      return false;
+    auto Object = exactObjectPayload(Saved->getBuffer(), MK);
+    if (Object.empty())
+      return false;
+    SmallVector<char, 0> Rebound;
+    if (!Prior.empty()) {
+      if (!ohm::rebindMachineImports(Object, Prior, Names, Rebound))
+        return false;
+      Object = StringRef(Rebound.data(), Rebound.size());
+    }
+    if (!I.imagesUnchanged() ||
+        !writeAtomic(StringRef(Output, Length), {Object}, 0666))
+      return false;
+    event(M.getModuleIdentifier(),
+          Prior.empty() ? "early-hit" : "early-provider-hit",
+          "checked native object");
+    return true;
+  };
+  if (Replay(Key, {}))
+    return 1;
+  std::string Hint;
+  if (Projected) {
+    Hint = joinPath(I.Entries, "llvmcache-" + Shape);
+    if (auto Prior = readPrivate(Hint, 1u << 20)) {
+      StringRef Old = Prior->getBuffer();
+      if (!Old.empty() && Old != Names && Replay(ForNames(Old), Old))
+        return 1;
     }
   }
   auto Origin = std::make_shared<EarlyOrigin>(M, std::move(Key));
+  Origin->ProviderHint = std::move(Hint);
+  Origin->Providers = std::move(Providers);
   PendingEarly = Origin;
   *Ticket = new std::shared_ptr<EarlyOrigin>(std::move(Origin));
 #endif
@@ -1433,8 +1477,12 @@ extern "C" void ohm_early_object_end_v1(void *Ticket, int Completed) {
     return;
   auto Sum = earlyIndexChecksum(Entry.Key, Entry.MachineKey);
   if (writeAtomic(joinPath(I.Entries, "llvmcache-" + Entry.Key),
-                  {"OHMOPT01", Sum, Entry.MachineKey}))
+                  {"OHMOPT01", Sum, Entry.MachineKey})) {
+    if (!Entry.ProviderHint.empty())
+      writeAtomic(Entry.ProviderHint,
+                  {StringRef(Entry.Providers.data(), Entry.Providers.size())});
     event(Entry.Input->getModuleIdentifier(), "early-committed",
           "checked native object");
+  }
 #endif
 }
