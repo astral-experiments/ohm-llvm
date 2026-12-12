@@ -49,6 +49,94 @@
 using namespace llvm;
 
 #if defined(__linux__) && defined(__x86_64__)
+/// Return the artifact ID from "<workspace context>/<package>/<id>/out".
+/// Also recover the context so paths outside this workspace stay exact.
+static StringRef workspaceID(StringRef Dir, StringRef &Context) {
+  if (!Dir.starts_with("/") || !Dir.consume_back("/out"))
+    return {};
+  auto [Package, ID] = Dir.rsplit('/');
+  if (ID.size() != 16 || !all_of(ID, isHexDigit))
+    return {};
+  auto [Prefix, Name] = Package.rsplit('/');
+  if (Name.empty() || !Prefix.contains("/build/workspaces/") ||
+      Dir.contains("/../") || Dir.contains("/./"))
+    return {};
+  Context = Prefix;
+  return ID;
+}
+
+std::string llvm::ohm::workspaceObjectCommand(StringRef Command) {
+  // Rustc's symbol metadata and all codegen arguments stay in the key.
+  // Cargo may send otherwise identical inputs to a different directory
+  // after changes to a transitive dependency. Recognize only its split
+  // arguments and matching pairs of directory and artifact hashes.
+  if (Command.contains(StringRef("\0\0", 2)))
+    return {};
+  SmallVector<StringRef, 128> Args;
+  Command.split(Args, '\0', -1, false);
+  StringRef Out, Extra;
+  for (size_t I = 1; I < Args.size(); ++I) {
+    StringRef A = Args[I];
+    if (Args[I - 1] == "--out-dir") {
+      if (!Out.empty())
+        return {};
+      Out = A;
+    } else if (Args[I - 1] == "-C" && A.consume_front("extra-filename=-")) {
+      if (!Extra.empty())
+        return {};
+      Extra = A;
+    }
+  }
+  StringRef Context;
+  auto ID = workspaceID(Out, Context);
+  if (ID.empty() || ID != Extra)
+    return {};
+
+  // Use a run of NULs for each hole. No unmodified argument can contain
+  // the marker and lengths, order and argument boundaries are preserved.
+  std::string Result = Command.str();
+  auto Mask = [&](StringRef Hash) {
+    Result.replace(Hash.data() - Command.data(), Hash.size(), Hash.size(), '\0');
+  };
+  Mask(ID);
+  Mask(Extra);
+  std::string Compact;
+  size_t Begin = 0;
+  for (size_t I = 1; I < Args.size(); ++I) {
+    StringRef A = Args[I], Prefix;
+    if (Args[I - 1] == "-L" && A.consume_front("dependency=")) {
+      auto Dep = workspaceID(A, Prefix);
+      // An added transitive dependency introduces a new search path
+      // even on consumers with the same direct imports. Rustc resolves
+      // these paths before lowering. Keep native and out-of-context
+      // paths exact, and keep the direct imports below.
+      if (I > 1 && !Dep.empty() && Prefix == Context) {
+        size_t End = Args[I - 1].data() - Command.data() - 1;
+        Compact.append(Result, Begin, End - Begin);
+        Begin = Args[I].end() - Command.data();
+      }
+    } else if (Args[I - 1] == "--extern") {
+      auto [Alias, Path] = A.split('=');
+      auto [Dir, File] = Path.rsplit('/');
+      // The preceding --extern can itself be a value, e.g. the
+      // directory in "-L --extern". Never mask a joined option.
+      if (Alias.empty() || Alias.starts_with("-") ||
+          !File.consume_front("lib") || !File.consume_back(".rmeta"))
+        continue;
+      auto [Name, Suffix] = File.rsplit('-');
+      auto Dep = workspaceID(Dir, Prefix);
+      if (!Name.empty() && !Dep.empty() && Prefix == Context && Suffix == Dep) {
+        Mask(Dep);
+        Mask(Suffix);
+      }
+    }
+  }
+  if (!Begin)
+    return Result;
+  Compact.append(Result, Begin, std::string::npos);
+  return Compact;
+}
+
 std::optional<ohm::DebugObjectImageGeneration>
 llvm::ohm::getDebugObjectImageGeneration() {
   std::optional<DebugObjectImageGeneration> Generation;
@@ -272,7 +360,7 @@ struct Invocation {
       StringRef A = Args[I], Key, V;
       // Cargo requests this frontend-only lint on workspace crates. It is
       // independent of machine diagnostics for no-debug and line objects.
-      // The whole command line still contributes to the object namespace.
+      // Keep the lint choice in the object namespace.
       if (ForLineObjects && A == "--test") {
         TestHarness = true;
         continue;
@@ -419,7 +507,16 @@ struct Invocation {
     Binaries.front().Path = Args[0].str();
     BLAKE3 Key;
     frame(Key, "ohm-debug-object-cache-images-v2");
-    frame(Key, All);
+    // Only the no-debug path proves the entire machine input without
+    // consulting source files. Keep debug and test invocations exact.
+    std::string Workspace = WithoutDebug ? ohm::workspaceObjectCommand(All)
+                                         : std::string();
+    if (Workspace.empty()) {
+      frame(Key, All);
+    } else {
+      frame(Key, "ohm-workspace-object-paths-v2");
+      frame(Key, Workspace);
+    }
     frame(Key, Cwd);
     unsigned Drivers = 0, LLVMs = 0;
     // A linked compiler extension can change machine code even when the IR and
