@@ -416,5 +416,101 @@ TEST(OhmTraitImports, RejectsMismatchedObjectOrMethod) {
            Defined));
   EXPECT_FALSE(rebind(Defined, Name, Longer, Out));
 }
+constexpr StringLiteral ShortImpl =
+    "_RINvXs2_NtCs7_4demo5localNtB6_4ItemNtCs4_6traits5Trait4readNtCs1_3arg4DataEB8_";
+constexpr StringLiteral LongImpl =
+    "_RINvXs3az_NtCs7_4demo5localNtB8_4ItemNtCs4_6traits5Trait4readNtCs1_3arg4DataEBa_";
+static std::string machineIR(StringRef Name, unsigned Value = 4) {
+  return ("target triple = \"x86_64-unknown-linux-gnu\"\n"
+          "declare i32 @" + Name +
+          "(i32)\n"
+          "define i32 @caller() {\n"
+          "  %v = call i32 @" + Name + "(i32 " + Twine(Value) +
+          ")\n  ret i32 %v\n}\n").str();
+}
+
+static bool machineSignature(StringRef IR, Bytes &Key, Bytes &Manifest) {
+  LLVMContext C;
+  auto M = read(C, IR);
+  return M && ohm::writeMachineImportSignature(*M, Key, Manifest);
+}
+
+TEST(OhmTraitImports, RebindsOnlyTheGenericImplOrdinal) {
+  Bytes Key, Names, Old, OtherKey, OtherNames, Current, Rebound;
+  ASSERT_TRUE(machineSignature(machineIR(ShortImpl), Key, Names));
+  ASSERT_TRUE(machineSignature(machineIR(LongImpl), OtherKey, OtherNames));
+  EXPECT_EQ(Key, OtherKey);
+  EXPECT_NE(Names, OtherNames);
+  ASSERT_TRUE(emit(machineIR(ShortImpl), Old));
+  ASSERT_TRUE(emit(machineIR(LongImpl), Current));
+  ASSERT_NE(Old, Current);
+  ASSERT_TRUE(ohm::rebindMachineImports(bytes(Old), bytes(Names),
+                                        bytes(OtherNames), Rebound));
+  EXPECT_EQ(Rebound, Current);
+  Bytes Changed, SameNames;
+  ASSERT_TRUE(machineSignature(machineIR(ShortImpl, 5), Changed, SameNames));
+  EXPECT_EQ(Names, SameNames);
+  EXPECT_NE(Key, Changed);
+  Bytes WrongNames(OtherNames);
+  WrongNames[WrongNames.size() - 4] = '3';
+  EXPECT_FALSE(ohm::rebindMachineImports(bytes(Old), bytes(Names),
+                                         bytes(WrongNames), Rebound));
+  Bytes Extra(OtherNames);
+  Extra.append(OtherNames.begin(), OtherNames.end());
+  EXPECT_FALSE(ohm::rebindMachineImports(bytes(Old), bytes(Names),
+                                         bytes(Extra), Rebound));
+  OtherNames.pop_back();
+  EXPECT_FALSE(ohm::rebindMachineImports(bytes(Old), bytes(Names),
+                                         bytes(OtherNames), Rebound));
+}
+
+TEST(OhmTraitImports, PreservesImportTypesAndCallAttributes) {
+  Bytes Key, Names, Changed, SameNames;
+  auto IR = machineIR(ShortImpl);
+  ASSERT_TRUE(machineSignature(IR, Key, Names));
+  IR.replace(IR.find("(i32)\n"), 5, "(i64)");
+  IR.replace(IR.find("(i32 4)"), 7, "(i64 4)");
+  ASSERT_TRUE(machineSignature(IR, Changed, SameNames));
+  EXPECT_EQ(Names, SameNames);
+  EXPECT_NE(Key, Changed);
+  Changed.clear();
+  SameNames.clear();
+  IR = machineIR(ShortImpl);
+  IR.insert(IR.find("(i32 4)") + 5, "noundef ");
+  ASSERT_TRUE(machineSignature(IR, Changed, SameNames));
+  EXPECT_EQ(Names, SameNames);
+  EXPECT_NE(Key, Changed);
+}
+
+TEST(OhmTraitImports, RejectsUnknownGenericNamesAndIndirectUses) {
+  Bytes Key, Names;
+  auto Reject = [&](StringRef IR) {
+    Key.clear();
+    Names.clear();
+    EXPECT_FALSE(machineSignature(IR, Key, Names)) << IR.str();
+  };
+  for (StringRef Offset : {StringRef("B6_"), StringRef("B8_")}) {
+    auto Broken = ShortImpl.str();
+    Broken[Broken.find(Offset.str()) + 1] = '3';
+    Reject(machineIR(Broken));
+  }
+  Reject(machineIR(ShortImpl) +
+         ("@ptr = constant ptr @" + ShortImpl + "\n").str());
+  Reject(machineIR(ShortImpl) +
+         ("declare i32 @\"\\01" + ShortImpl + "\"(i32)\n").str());
+  Reject(machineIR(ShortImpl) + "module asm \"nop\"\n");
+  Reject(machineIR(ShortImpl) +
+         "define void @f() { call void asm sideeffect \"\", \"\"() ret void }\n");
+  Reject(withLines(ShortImpl, 12, 'a'));
+  auto BadOrdinal = LongImpl.str();
+  BadOrdinal[BadOrdinal.find("3az_")] = '0';
+  Reject(machineIR(BadOrdinal));
+  Reject(machineIR(ShortImpl) +
+         ("declare i32 @" + LongImpl + "(i32)\n"
+          "define i32 @ambiguous() { %v = call i32 @" + LongImpl +
+          "(i32 4) ret i32 %v }\n").str());
+}
+
+
 #endif
 } // namespace

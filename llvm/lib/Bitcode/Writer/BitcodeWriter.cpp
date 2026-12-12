@@ -5790,7 +5790,8 @@ void BitcodeWriter::writeModuleImpl(const Module &M,
                                     const ModuleSummaryIndex *Index,
                                     bool GenerateHash, ModuleHash *ModHash,
                                     DebugObjectSourceMap *SourceMap,
-                                    MachineUseState *Uses) {
+                                    MachineUseState *Uses,
+                                    function_ref<StringRef(const Function &)> Name) {
   assert(!WroteStrtab);
 
   // The Mods vector is used by irsymtab::build, which requires non-const
@@ -5802,7 +5803,8 @@ void BitcodeWriter::writeModuleImpl(const Module &M,
 
   ModuleBitcodeWriter ModuleWriter(M, StrtabBuilder, *Stream,
                                    ShouldPreserveUseListOrder, Index,
-                                   GenerateHash, ModHash, SourceMap, Uses);
+                                   GenerateHash, ModHash, SourceMap, Uses,
+                                   nullptr, Name);
   if (!Uses || Uses->Complete)
     ModuleWriter.write();
 }
@@ -5838,6 +5840,19 @@ bool llvm::writeDebugObjectBitcode(const Module &M,
                                    SmallVectorImpl<char> &Buffer,
                                    DebugObjectSourceMap *Map,
                                    bool AllowMachineOnlyUses) {
+  return BitcodeWriter::writeObjectInput(M, Buffer, Map, AllowMachineOnlyUses,
+                                         {});
+}
+
+bool llvm::writeProjectedMachineInput(
+    const Module &M, SmallVectorImpl<char> &Buffer,
+    function_ref<StringRef(const Function &)> Name) {
+  return BitcodeWriter::writeObjectInput(M, Buffer, nullptr, true, Name);
+}
+
+bool BitcodeWriter::writeObjectInput(
+    const Module &M, SmallVectorImpl<char> &Buffer, DebugObjectSourceMap *Map,
+    bool AllowMachineOnlyUses, function_ref<StringRef(const Function &)> Name) {
   // Use-list ordering can affect machine-code generation. If the process
   // explicitly forbids writing it, this compilation cannot supply a key.
   if (!M.isMaterialized() || !M.getTargetTriple().isOSBinFormatELF() ||
@@ -5848,8 +5863,11 @@ bool llvm::writeDebugObjectBitcode(const Module &M,
   BitcodeWriter Writer(Buffer);
   MachineUseState Uses;
   Uses.OptimizerInput = !AllowMachineOnlyUses;
-  Writer.writeModuleImpl(M, true, nullptr, false, nullptr, Map, &Uses);
-  Writer.writeSymtab();
+  Writer.writeModuleImpl(M, true, nullptr, false, nullptr, Map, &Uses, Name);
+  // The optional symbol table derives from unprojected names. The projected
+  // declaration and the complete set of use records remain in the module.
+  if (!Name)
+    Writer.writeSymtab();
   Writer.writeStrtab();
   if (!Uses.Complete || (Map && !Map->Valid))
     return false;
