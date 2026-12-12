@@ -72,6 +72,67 @@ struct CallerChange {
   std::string Getter = {};
 };
 
+// Require every live old tail exactly once and every dead or replacement
+// tail zero times, including unaligned and overlapping occurrences. When
+// separate searches would exceed the scan budget, check all tails together.
+static bool checkCallerTails(StringRef Object, ArrayRef<CallerChange> Callers) {
+  constexpr size_t Limit = 64u << 20;
+  if (Object.size() < 16 || Object.size() > Limit)
+    return false;
+  if (Callers.size() <= Limit / Object.size()) {
+    for (const auto &C : Callers) {
+      char Tail[16];
+      support::endian::write64le(Tail, C.File.size());
+      support::endian::write32le(Tail + 8, C.Before);
+      support::endian::write32le(Tail + 12, C.Column);
+      StringRef Pattern(Tail, sizeof(Tail));
+      size_t First = Object.find(Pattern);
+      if ((First == StringRef::npos) != C.Dead ||
+          (!C.Dead && Object.find(Pattern, First + 1) != StringRef::npos))
+        return false;
+      support::endian::write32le(Tail + 8, C.After);
+      if (Object.contains(Pattern))
+        return false;
+    }
+    return true;
+  }
+
+  // Cap auxiliary storage and charge the scan plus every candidate window
+  // against the same budget. An ordered table bounds each full-key lookup
+  // even for adversarial inputs. The first byte is only a prefilter.
+  if (Callers.size() > 4096)
+    return false;
+  bool Prefix[256] = {};
+  using Tail = std::pair<uint64_t, uint64_t>;
+  std::map<Tail, bool> Required;
+  for (const auto &C : Callers) {
+    Prefix[uint8_t(C.File.size())] = true;
+    auto add = [&](unsigned Line, bool Needed) {
+      Tail Key{C.File.size(), Line | (uint64_t(C.Column) << 32)};
+      return Required.try_emplace(Key, Needed).first->second == Needed;
+    };
+    if (!add(C.Before, !C.Dead) || !add(C.After, false))
+      return false;
+  }
+  size_t Remaining = (Limit - Object.size()) / 16;
+  const char *Last = Object.end() - 16;
+  for (const char *P = Object.begin(); P <= Last; ++P) {
+    if (!Prefix[uint8_t(*P)])
+      continue;
+    if (!Remaining)
+      return false;
+    --Remaining;
+    auto It = Required.find({support::endian::read64le(P),
+                             support::endian::read64le(P + 8)});
+    if (It == Required.end())
+      continue;
+    if (!It->second)
+      return false;
+    It->second = false;
+  }
+  return none_of(Required, [](const auto &Entry) { return Entry.second; });
+}
+
 // Mirror rustc's dwarf_certificate::compare. Require an unambiguous,
 // monotone line mapping for each changed file. Unchanged files must preserve
 // every coordinate. Rebase only after validating the complete certificate.
@@ -755,22 +816,8 @@ static bool renameObjectImports(StringRef Object,
     // .data.rel.ro). Section names can't prove absence. Require each live
     // tail to be unique in the original bytes, and no unused or replacement
     // tail anywhere. Bound the work for objects with many moved records.
-    if (Callers.size() > (64u << 20) / Object.size())
+    if (!checkCallerTails(Object, Callers))
       return false;
-    for (const auto &C : Callers) {
-      char Tail[16];
-      support::endian::write64le(Tail, C.File.size());
-      support::endian::write32le(Tail + 8, C.Before);
-      support::endian::write32le(Tail + 12, C.Column);
-      StringRef Pattern(Tail, sizeof(Tail));
-      size_t First = Object.find(Pattern);
-      if ((First == StringRef::npos) != C.Dead ||
-          (!C.Dead && Object.find(Pattern, First + 1) != StringRef::npos))
-        return false;
-      support::endian::write32le(Tail + 8, C.After);
-      if (Object.contains(Pattern))
-        return false;
-    }
     DenseMap<unsigned, unsigned> Owners;
     DenseMap<unsigned, StringRef> Getters;
     for (auto [I, S] : enumerate(Sections)) {
