@@ -1715,6 +1715,7 @@ void ModuleBitcodeWriter::writeModuleInfo() {
         DeclarationName && GV.isDeclaration() ? DeclarationName(GV) : GV.getName();
     if (Name != GV.getName() && LineCertificate && !ProjectDataColumns) {
       LineCertificate->findProjectableColumns();
+      VE.setSourceMap(LineCertificate->prepareDataCalls(M, DeclarationName));
       ProjectDataColumns = true;
     }
     Vals.push_back(addToStrtab(Name));
@@ -1954,9 +1955,10 @@ void ModuleBitcodeWriter::writeDILocation(const DILocation *N,
     Abbrev = createDILocationAbbrev();
 
   Record.push_back(N->isDistinct());
-  Record.push_back(LineCertificate ? LineCertificate->line(N->getFile(), N->getLine())
+  Record.push_back(LineCertificate ? LineCertificate->expressionLine(N)
                                    : VE.debugLine(N, N->getLine()));
-  Record.push_back(N->getColumn());
+  Record.push_back(LineCertificate ? LineCertificate->expressionColumn(N)
+                                   : N->getColumn());
   Record.push_back(VE.getMetadataID(N->getScope()));
   Record.push_back(VE.getMetadataOrNullID(N->getInlinedAt()));
   Record.push_back(N->isImplicitCode());
@@ -2322,7 +2324,7 @@ void ModuleBitcodeWriter::writeDILexicalBlock(const DILexicalBlock *N,
   Record.push_back(N->isDistinct());
   Record.push_back(VE.getMetadataOrNullID(N->getScope()));
   Record.push_back(VE.getMetadataOrNullID(N->getFile()));
-  Record.push_back(LineCertificate ? LineCertificate->line(N->getFile(), N->getLine())
+  Record.push_back(LineCertificate ? LineCertificate->expressionLine(N)
                                    : VE.debugLine(N, N->getLine()));
   Record.push_back(ProjectDataColumns ? LineCertificate->lexicalColumn(N)
                                       : N->getColumn());
@@ -3942,9 +3944,10 @@ void ModuleBitcodeWriter::writeFunction(
           // Just repeat the same debug loc as last time.
           Stream.EmitRecord(bitc::FUNC_CODE_DEBUG_LOC_AGAIN, Vals);
         } else {
-          Vals.push_back(LineCertificate ? LineCertificate->line(DL->getFile(), DL->getLine())
-                                     : VE.debugLine(DL, DL->getLine()));
-          Vals.push_back(DL->getColumn());
+          Vals.push_back(LineCertificate ? LineCertificate->expressionLine(DL)
+                                         : VE.debugLine(DL, DL->getLine()));
+          Vals.push_back(LineCertificate ? LineCertificate->expressionColumn(DL)
+                                         : DL->getColumn());
           Vals.push_back(VE.getMetadataOrNullID(DL->getScope()));
           Vals.push_back(VE.getMetadataOrNullID(DL->getInlinedAt()));
           Vals.push_back(DL->isImplicitCode());
