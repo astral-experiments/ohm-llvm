@@ -41,6 +41,8 @@ class DwarfLineCertificate {
   llvm::BLAKE3 RecordHash;
   llvm::StringRef CompilationDirectory;
   bool Valid = true;
+  const llvm::Function *Helper = nullptr;
+  const llvm::DISubprogram *HelperSP = nullptr;
   llvm::DenseSet<const llvm::DILexicalBlock *> ProjectedColumns;
 
   llvm::DenseSet<const llvm::DILexicalBlock *> CheckedColumns;
@@ -102,6 +104,10 @@ class DwarfLineCertificate {
         visit(Operand.get(), Depth + 1);
         continue;
       }
+      // The display and linkage names must occur nowhere else, even
+      // as a different operand on the same distinct subprogram.
+      if (Node == HelperSP && (Index == 2 || Index == 3))
+        continue;
       // DIFile's third operand is its checksum value. The same uniqued string
       // may also occur in arbitrary program metadata or in another DIFile
       // field. Masking it there would omit a real input to code generation.
@@ -130,7 +136,18 @@ public:
 
   llvm::ValueEnumerationHints enumerationHints() const { return Hints; }
 
-  bool prepare(const llvm::Module &M) {
+  bool isHelper(const llvm::Function &F) const { return &F == Helper; }
+
+  bool prepare(const llvm::Module &M, const llvm::Function *Local = nullptr) {
+    if (Local) {
+      Helper = Local;
+      HelperSP = Local->getSubprogram();
+      if (Local->getParent() != &M || !Local->hasInternalLinkage() ||
+          !HelperSP || !HelperSP->isDistinct() || !HelperSP->getRawName() ||
+          HelperSP->getLinkageName() != Local->getName() ||
+          HelperSP->getName() == HelperSP->getLinkageName())
+        return false;
+    }
     unsigned Units = 0;
     for (const auto *CU : M.debug_compile_units()) {
       if (++Units != 1 || !CU->getFile() ||
@@ -158,6 +175,8 @@ public:
     for (const auto &IFunc : M.ifuncs())
       VisitAttachments(IFunc);
     for (const auto &F : M) {
+      if (Helper && &F != Helper && F.getSubprogram() == HelperSP)
+        return false;
       VisitAttachments(F);
       for (const auto &BB : F) {
         if (const_cast<llvm::BasicBlock &>(BB).getTrailingDbgRecords())
@@ -182,6 +201,11 @@ public:
           }
         }
       }
+    }
+    if (HelperSP) {
+      for (auto *Name : {HelperSP->getRawName(), HelperSP->getRawLinkageName()})
+        if (OtherStrings.contains(Name) || Checksums.contains(Name))
+          return false;
     }
     LineRanks.reserve(Visited.size() / 4);
     return Valid;
@@ -526,7 +550,13 @@ public:
   }
 
   bool mask(const MDString *Str) {
-    bool Mask = isChecksumOnly(Str);
+    unsigned Mask = isChecksumOnly(Str);
+    if (HelperSP) {
+      if (Str == HelperSP->getRawName())
+        Mask = 2;
+      else if (Str == HelperSP->getRawLinkageName())
+        Mask = 3;
+    }
     MaskedStrings.push_back(Mask);
     return Mask;
   }
@@ -547,9 +577,12 @@ public:
     if (!Valid || !CallerMap.Valid)
       return false;
     llvm::BLAKE3 Hash;
-    Hash.update(llvm::arrayRefFromStringRef(
-        Columns.empty() ? "ohm-line-record-certificate-v1"
-                        : "ohm-line-record-certificate-columns-v2"));
+    llvm::StringRef Version = Columns.empty()
+                                  ? "ohm-line-record-certificate-v1"
+                                  : "ohm-line-record-certificate-columns-v2";
+    if (Helper)
+      Version = "ohm-line-record-certificate-helper-v1";
+    Hash.update(llvm::arrayRefFromStringRef(Version));
     auto HashField = [&](llvm::ArrayRef<uint8_t> Bytes) {
       uint64_t Size = Bytes.size();
       std::array<uint8_t, 8> Length;

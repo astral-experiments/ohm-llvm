@@ -257,10 +257,11 @@ static StringRef traitImportMethodPath(StringRef Name) {
 // An earlier impl can change both the ordinal and the backreference to
 // the module. Project the name as if it had no ordinal, after checking
 // the backreference resolves to precisely that module.
-static StringRef methodPath(StringRef Name, SmallVectorImpl<char> &Storage) {
+static StringRef methodPath(StringRef Name, SmallVectorImpl<char> &Storage,
+                            StringRef *Leaf = nullptr, bool Local = false) {
   StringRef Rest = Name;
   if (!Rest.consume_front("_RNvMs"))
-    return traitImportMethodPath(Name);
+    return Leaf ? StringRef() : traitImportMethodPath(Name);
 
   StringRef Ordinal = Rest.take_while(isAlnum);
   // Accept only explicit ordinals with at most ten base-62 digits.
@@ -277,15 +278,27 @@ static StringRef methodPath(StringRef Name, SmallVectorImpl<char> &Storage) {
 
   // Offsets are relative to the end of "_R". Here Offset is 5 to 15,
   // so (Offset - 1) fits in one digit. Without an ordinal it becomes 2.
-  constexpr StringLiteral Digits("0123456789abcdef");
+  // Local helper names also allow an impl in an immediate child of
+  // the receiver module. Its parent path begins two bytes later.
+  constexpr StringLiteral Digits("0123456789abcdefg");
   if (!Rest.consume_front("NtB") || Rest.size() < 2 ||
-      Rest[0] != Digits[Offset - 1] || Rest[1] != '_')
+      Rest[1] != '_' ||
+      (Rest[0] != Digits[Offset - 1] &&
+       !(Local && ModulePath.starts_with("NtNt") &&
+         Rest[0] == Digits[Offset + 1])))
     return {};
   Rest = Rest.drop_front(2);
   StringRef ReceiverAndMethod = Rest;
-  if (!consumeIdentifier(Rest) || !consumeIdentifier(Rest) || !Rest.empty())
+  if (!consumeIdentifier(Rest))
+    return {};
+  StringRef Method = Rest;
+  if (!consumeIdentifier(Rest) || !Rest.empty())
     return {};
 
+  if (Leaf) {
+    *Leaf = Method.drop_while(isDigit);
+    return Name.drop_back(Leaf->size());
+  }
   raw_svector_ostream(Storage)
       << "_RNvM" << ModulePath << "NtB2_" << ReceiverAndMethod;
   return StringRef(Storage.data(), Storage.size());
@@ -346,6 +359,67 @@ static bool isDirectImport(const Function &F) {
   });
 }
 
+// Recognize a paired identifier change in an internal helper and one of
+// its direct imports. Retain both complete paths, including the method
+// prefixes, ordinal and encoded byte lengths. Only the final underscore-
+// delimited word is separately bound, and it must agree on both methods.
+struct HelperPair {
+  StringRef Helper, Import, Display, Token;
+  bool parse(StringRef Local, StringRef Callee) {
+    SmallString<0> Unused;
+    StringRef Leaf;
+    if (methodPath(Local, Unused, &Display, true).empty() ||
+        methodPath(Callee, Unused, &Leaf).empty())
+      return false;
+    Token = Display.rsplit('_').second;
+    if (Token.empty() || Token != Leaf.rsplit('_').second ||
+        !all_of(Token, [](char C) { return C >= 'a' && C <= 'z'; }))
+      return false;
+    Helper = Local.drop_back(Token.size());
+    Import = Callee.drop_back(Token.size());
+    return true;
+  }
+};
+
+static const Function *pairedHelper(const Function &F, HelperPair &Pair) {
+  if (!F.hasHiddenVisibility() || !F.hasOneUse())
+    return nullptr;
+  auto *CB = cast<CallBase>(*F.user_begin());
+  if (!CB->getParent() || CB->getCalledFunction() != &F ||
+      CB->hasOperandBundles() || (!isa<CallInst>(CB) && !isa<InvokeInst>(CB)))
+    return nullptr;
+  const auto *H = CB->getFunction();
+  if (!H || H->getParent() != F.getParent() || !H->hasInternalLinkage() ||
+      !H->hasGlobalUnnamedAddr() ||
+      !H->hasOneUse() || H->hasComdat() || H->hasSection() ||
+      H->isUsedByMetadata() || H->isVarArg() || H->getAddressSpace() ||
+      !H->getSubprogram() || !Pair.parse(H->getName(), F.getName()))
+    return nullptr;
+  auto *Caller = dyn_cast<CallBase>(*H->user_begin());
+  auto *SP = H->getSubprogram();
+  if (!Caller || !Caller->getParent() || !Caller->getFunction() ||
+      Caller->getFunction()->getParent() != F.getParent() ||
+      Caller->getCalledFunction() != H || Caller->hasOperandBundles() ||
+      (!isa<CallInst>(Caller) && !isa<InvokeInst>(Caller)) ||
+      Caller->getFunction() == H || !SP->isLocalToUnit() ||
+      SP->getName() != Pair.Display || SP->getLinkageName() != H->getName() ||
+      H->getParent()->getNamedValue(("\1" + H->getName()).str()))
+    return nullptr;
+  // A matching read-only data import in this same helper supplies a
+  // witness for which method pair to consider. The data symbol itself
+  // is still checked by the ordinary import and relocation guards.
+  for (const BasicBlock &BB : *H)
+    for (const Instruction &I : BB)
+      if (const auto *Use = dyn_cast<CallBase>(&I))
+        for (const auto &Arg : Use->args())
+          if (auto *G = dyn_cast<GlobalVariable>(Arg.get());
+              G && !staticImportPath(G->getName()).empty() &&
+              G->getName().rsplit('_').second.equals_insensitive(Pair.Token) &&
+              directDataImport(*G))
+            return H;
+  return nullptr;
+}
+
 bool ohm::isRegisterBarrier(const CallBase &CB) {
   // 'r' selects a general-purpose register. The 'q' modifier prints its
   // 64-bit name inside a fixed comment. No symbol spelling or assembler
@@ -369,6 +443,15 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
       !M.alias_empty() || !M.ifunc_empty())
     return false;
 
+  const auto *Units = M.getNamedMetadata("llvm.dbg.cu");
+  const auto *CU = Units && Units->getNumOperands() == 1
+                       ? dyn_cast<DICompileUnit>(Units->getOperand(0))
+                       : nullptr;
+  bool Lines = CU && CU->getEmissionKind() == DICompileUnit::LineTablesOnly &&
+               !CU->getDebugInfoForProfiling();
+  const Function *Helper = nullptr, *Partner = nullptr;
+  StringRef ImportPath;
+  size_t ImportOffset = 0;
   SmallString<128> Canonical;
   DenseMap<const GlobalObject *, StringRef> Paths;
   StringSet<> Seen;
@@ -387,18 +470,28 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
         M.getNamedValue(Path))
       return false;
     Paths[&F] = It->getKey();
+    HelperPair Pair;
+    if (Lines && !Helper && (Helper = pairedHelper(F, Pair))) {
+      ImportPath = It->getKey();
+      auto Bind = [&](const Function *Fn, StringRef Prefix) {
+        auto Key = (Prefix + ".ohm.word").str();
+        auto [Entry, Added] = Seen.insert(Key);
+        if (!Added || M.getNamedValue(Key))
+          return false;
+        Paths[Fn] = Entry->getKey();
+        return true;
+      };
+      if (!Bind(Helper, Pair.Helper) || !Bind(&F, Pair.Import))
+        return false;
+      Partner = &F;
+      ImportOffset = Imports.size();
+    }
     Imports.append(F.getName().begin(), F.getName().end());
     Imports.push_back('\0');
   }
   // Keep separate external data declarations distinct even when they
   // belong to the same module. The closed bitcode binds each use to
   // its exact declaration index, including the argument attributes.
-  const auto *Units = M.getNamedMetadata("llvm.dbg.cu");
-  const auto *CU = Units && Units->getNumOperands() == 1
-                       ? dyn_cast<DICompileUnit>(Units->getOperand(0))
-                       : nullptr;
-  bool Lines = CU && CU->getEmissionKind() == DICompileUnit::LineTablesOnly &&
-               !CU->getDebugInfoForProfiling();
   unsigned Ordinal = 0;
   for (const GlobalVariable &G : M.globals()) {
     StringRef Path = staticImportPath(G.getName());
@@ -436,8 +529,25 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
   raw_svector_ostream Stream(Certificate);
   // Rust encodes source spans in !srcloc for inline asm diagnostics. Keep
   // the original locations on the live module, including on a cache miss.
-  if (!writeProjectedDwarfImportCertificate(M, Stream, GetName, HasBarrier))
-    return false;
+  // Keep the ordinary probe roster and retry its exact certificate if a
+  // projected metadata string also has another use. Neither pass mutates IR.
+  bool Reserved = Helper && any_of(M.global_objects(), [](const auto &G) {
+    return G.hasSection() && G.getSection().starts_with(".debug");
+  });
+  if (Reserved ||
+      !writeProjectedDwarfHelperCertificate(M, Stream, GetName, HasBarrier,
+                                             Helper)) {
+    if (!Helper)
+      return false;
+    Paths.erase(Helper);
+    Paths[Partner] = ImportPath;
+    Certificate.clear();
+    if (!writeProjectedDwarfImportCertificate(M, Stream, GetName, HasBarrier))
+      return false;
+  } else if (Helper) {
+    auto Tag = (".helper." + Helper->getName() + "|").str();
+    Imports.insert(Imports.begin() + ImportOffset, Tag.begin(), Tag.end());
+  }
   CertificateReader Reader{StringRef(Certificate.data(), Certificate.size())};
   StringRef Directory, Digest;
   if (!Reader.header(Directory, Digest) || Certificate.size() >= (128u << 20))
@@ -458,7 +568,8 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
 static bool renameObjectImports(StringRef Object,
                                 const StringMap<StringRef> &Renames,
                                 SmallVectorImpl<char> &Output,
-                                ArrayRef<CallerChange> Callers = {}) {
+                                ArrayRef<CallerChange> Callers = {},
+                                std::pair<StringRef, StringRef> Display = {}) {
   using Header = object::ELF64LE::Ehdr;
   using Section = object::ELF64LE::Shdr;
   using Symbol = object::ELF64LE::Sym;
@@ -691,6 +802,48 @@ static bool renameObjectImports(StringRef Object,
       if (Count != 1)
         return false;
   }
+
+  // Only the display name of a fully inlined helper may survive. Refuse
+  // any other occurrence of either name, including a retained definition,
+  // an outlined clone, inline assembly, or a string in application data.
+  // A same-width replacement preserves offsets and relocation addends.
+  size_t DebugIndex = 0, NameOffset = 0;
+  if (!Display.first.empty()) {
+    NameOffset = Object.find(Display.first);
+    if (Display.first.size() != Display.second.size() ||
+        NameOffset == StringRef::npos || !NameOffset ||
+        Object.find(Display.first, NameOffset + 1) != StringRef::npos ||
+        Object.contains(Display.second))
+      return false;
+    for (auto [I, S] : enumerate(Sections)) {
+      if (StringRef(Table.data() + S.sh_name) != ".debug_str")
+        continue;
+      if (!I || DebugIndex || S.sh_type != ELF::SHT_PROGBITS ||
+          S.sh_flags != (ELF::SHF_MERGE | ELF::SHF_STRINGS) ||
+          S.sh_entsize != 1 || S.sh_addralign != 1 ||
+          S.sh_offset < sizeof(Header) || NameOffset < S.sh_offset ||
+          NameOffset + Display.first.size() >= S.sh_offset + S.sh_size ||
+          (NameOffset != S.sh_offset && Object[NameOffset - 1]) ||
+          Object[NameOffset + Display.first.size()])
+        return false;
+      DebugIndex = I;
+    }
+    if (!DebugIndex)
+      return false;
+    const Section &Str = Sections[DebugIndex];
+    for (auto [I, S] : enumerate(Sections))
+      if (I != DebugIndex && S.sh_type != ELF::SHT_NOBITS && S.sh_size &&
+          S.sh_offset < Str.sh_offset + Str.sh_size &&
+          S.sh_offset + S.sh_size > Str.sh_offset)
+        return false;
+    for (const auto &S : Symbols)
+      if (S.st_shndx == ELF::SHN_XINDEX ||
+          (S.st_shndx == DebugIndex &&
+           (S.getType() != ELF::STT_SECTION ||
+            S.getBinding() != ELF::STB_LOCAL || S.st_value || S.st_size)))
+        return false;
+  }
+  bool FoundName = false;
   // Every surviving reference must be an ordinary code relocation. In
   // particular refuse imports that occur as addresses in data or DWARF.
   SmallDenseSet<size_t> Referenced;
@@ -707,6 +860,8 @@ static bool renameObjectImports(StringRef Object,
         Rel.sh_entsize != sizeof(Relocation) ||
         Rel.sh_size % sizeof(Relocation))
       return false;
+    if (DebugIndex && Rel.sh_info == DebugIndex)
+      return false;
     const auto &Target = Sections[Rel.sh_info];
     bool CheckData = !DataImports.empty() &&
                      (Target.sh_flags & ELF::SHF_EXECINSTR);
@@ -721,6 +876,23 @@ static bool renameObjectImports(StringRef Object,
       auto Id = R.getSymbol(false);
       if (Id >= Symbols.size())
         return false;
+      if (DebugIndex && Symbols[Id].st_shndx == DebugIndex) {
+        const auto &Str = Sections[DebugIndex];
+        if (R.getType(false) != ELF::R_X86_64_32 || R.r_addend < 0 ||
+            uint64_t(R.r_addend) >= Str.sh_size)
+          return false;
+        size_t Off = Str.sh_offset + R.r_addend;
+        if (Off >= NameOffset && Off <= NameOffset + Display.first.size()) {
+          if (Off != NameOffset || FoundName ||
+              StringRef(Table.data() + Target.sh_name) != ".debug_info" ||
+              Target.sh_type != ELF::SHT_PROGBITS || Target.sh_flags ||
+              Target.sh_size < 4 || R.r_offset > Target.sh_size - 4 ||
+              support::endian::read32le(Object.data() + Target.sh_offset +
+                                        R.r_offset))
+            return false;
+          FoundName = true;
+        }
+      }
       if (CheckData) {
         if ((Off && R.r_offset <= Previous) || R.r_offset < Occupied)
           return false;
@@ -775,7 +947,7 @@ static bool renameObjectImports(StringRef Object,
       }
     }
   }
-  if (Referenced.size() != Changed.size())
+  if ((DebugIndex && !FoundName) || Referenced.size() != Changed.size())
     return false;
   Builder.finalize();
   if (Builder.getSize() > (128u << 20))
@@ -789,6 +961,9 @@ static bool renameObjectImports(StringRef Object,
   StrSec.sh_size = Builder.getSize();
   H.e_shoff = alignTo(StrSec.sh_offset + StrSec.sh_size, 8);
   Output.assign(Object.begin(), Object.begin() + StrSec.sh_offset);
+  if (DebugIndex)
+    memcpy(Output.data() + NameOffset, Display.second.data(),
+           Display.second.size());
   for (auto [Off, Line] : LinePatches)
     support::endian::write32le(Output.data() + Off, Line);
   Output.resize(H.e_shoff + H.e_shnum * sizeof(Section), 0);
@@ -811,14 +986,34 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
   Current = Next.Bytes;
   if ((!Old.empty() && Old.back()) || (!Current.empty() && Current.back()))
     return false;
+  std::pair<StringRef, StringRef> Display;
+  bool SeenHelper = false;
   StringMap<StringRef> Renames;
   while (!Old.empty() && !Current.empty()) {
     auto [Before, OldTail] = Old.split('\0');
     auto [After, NewTail] = Current.split('\0');
     if (Before.empty() || After.empty())
       return false;
-    if (Before != After && (!sameMethodPath(Before, After) ||
-                            !Renames.try_emplace(Before, After).second))
+    bool Paired = Before.starts_with(".helper.");
+    if (Paired != After.starts_with(".helper."))
+      return false;
+    if (Paired) {
+      auto [Local, Callee] = Before.drop_front(8).split('|');
+      auto [NewLocal, NewCallee] = After.drop_front(8).split('|');
+      HelperPair A, B;
+      if (SeenHelper || !A.parse(Local, Callee) ||
+          !B.parse(NewLocal, NewCallee) || A.Helper != B.Helper ||
+          A.Import != B.Import || A.Token.size() != B.Token.size())
+        return false;
+      SeenHelper = true;
+      if (Before != After) {
+        if (!Renames.try_emplace(Callee, NewCallee).second)
+          return false;
+        Display = {A.Display, B.Display};
+      }
+    } else if (Before != After &&
+               (!sameMethodPath(Before, After) ||
+                !Renames.try_emplace(Before, After).second))
       return false;
     Old = OldTail;
     Current = NewTail;
@@ -826,14 +1021,15 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
   if (!Old.empty() || !Current.empty())
     return false;
   if (BeforeLines == AfterLines)
-    return !Renames.empty() && renameObjectImports(Object, Renames, Output);
+    return !Renames.empty() &&
+           renameObjectImports(Object, Renames, Output, {}, Display);
   SourceMap Map;
   SmallVector<CallerChange, 0> Callers;
   std::optional<CallContinuation> Split;
   if (!compareLines(BeforeLines, AfterLines, Map, Callers, Split))
     return false;
   if (Map.empty() && !Renames.empty())
-    return renameObjectImports(Object, Renames, Output);
+    return renameObjectImports(Object, Renames, Output, {}, Display);
   auto Rebased = rebaseDwarf4WithContinuation(
       MemoryBufferRef(Object, "cached trait donor"), Map,
       Split ? &*Split : nullptr);
@@ -847,7 +1043,7 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
   }
   return renameObjectImports(
       StringRef(Rebased->Bytes.data(), Rebased->Bytes.size()), Renames, Output,
-      Callers);
+      Callers, Display);
 }
 
 // A monomorphic receiver and trait, with a single nominal method type

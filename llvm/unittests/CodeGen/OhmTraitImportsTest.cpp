@@ -315,6 +315,110 @@ static bool rebind(ArrayRef<char> Input, StringLiteral Old,
                                  bytes(NewManifest), Out);
 }
 
+static std::string helperIR(StringRef Word, bool Inlined = false) {
+  auto Helper =
+      ("_RNvMs_NtNtCs1_5types3map5extraNtB6_4Item11check_" + Word).str();
+  auto Import = ("_RNvMs_NtCs1_5types3mapNtB4_4Item8is_" + Word).str();
+  auto Data = "_RNvNtCs1_5types3map10RULE_" + Word.upper();
+  auto IR = withLines(Helper, 80, 'a');
+  auto Call = "  %v = call i32 @" + Helper + "(), !dbg !7";
+  auto Body =
+      (Twine("  %v = call i32 @") + Import + "(), !dbg !17\n"
+       "  %w = call i32 @consume(ptr @" + Data + "), !dbg !18\n"
+       "  %sum = add i32 %v, %w, !dbg !18").str();
+  if (Inlined) {
+    IR.replace(IR.find(Call), Call.size(), Body);
+    IR.replace(IR.find("ret i32 %v"), 10, "ret i32 %sum");
+  }
+  std::string Header =
+      (Twine("@") + Data + " = external hidden global i32\n"
+       "declare i32 @consume(ptr readonly)\n"
+       "declare hidden i32 @" + Import + "()\n").str();
+  if (!Inlined)
+    Header += "define internal i32 @" + Helper +
+              "() unnamed_addr !dbg !12 {\n" + Body +
+              "\n  ret i32 %sum, !dbg !18\n}\n";
+  std::string Decl = "declare i32 @" + Helper + "()";
+  IR.replace(IR.find(Decl), Decl.size(), Header);
+  StringRef At = Inlined ? ", inlinedAt: !7" : "";
+  return (IR + "!12 = distinct !DISubprogram(name: \"check_" + Word +
+          "\", linkageName: \"" + Helper + "\", scope: !3, file: !3, "
+          "line: 30, type: !5, scopeLine: 30, spFlags: DISPFlagLocalToUnit | "
+          "DISPFlagDefinition | DISPFlagOptimized, unit: !0)\n"
+          "!17 = !DILocation(line: 31, column: 3, scope: !12" + At + ")\n"
+          "!18 = !DILocation(line: 32, column: 3, scope: !12" + At + ")\n")
+      .str();
+}
+
+TEST(OhmTraitImports, RequiresExclusiveLocalMethodNames) {
+  Bytes First, Second;
+  ASSERT_TRUE(signature(helperIR("state"), First));
+  ASSERT_TRUE(signature(helperIR("value"), Second));
+  EXPECT_EQ(First, Second);
+  Bytes SharedState, SharedValue, UnpairedState, UnpairedValue;
+  for (StringRef Word : {"state", "value"}) {
+    auto &SharedKey = Word == "state" ? SharedState : SharedValue;
+    auto &UnpairedKey = Word == "state" ? UnpairedState : UnpairedValue;
+    std::string Shared =
+        (helperIR(Word) + "!other = !{!21}\n!21 = !{!\"check_" + Word + "\"}\n")
+            .str();
+    ASSERT_TRUE(signature(Shared, SharedKey));
+
+    auto IR = helperIR(Word);
+    auto Static = "RULE_" + Word.upper();
+    while (IR.find(Static) != std::string::npos)
+      IR.replace(IR.find(Static), Static.size(), "RULE_OTHER");
+    ASSERT_TRUE(signature(IR, UnpairedKey));
+
+    IR = helperIR(Word);
+    while (IR.find("11check_") != std::string::npos)
+      IR.replace(IR.find("11check_"), 8, "11write_");
+    IR.replace(IR.find("\"check_"), 7, "\"write_");
+    Bytes Other;
+    ASSERT_TRUE(signature(IR, Other));
+    EXPECT_NE(First, Other);
+  }
+  EXPECT_NE(SharedState, SharedValue);
+  EXPECT_NE(UnpairedState, UnpairedValue);
+}
+
+TEST(OhmTraitImports, RequiresFullyInlinedLocalMethod) {
+  Bytes Key, Old, AfterKey, Next, Retained, Before, After, Out;
+  ASSERT_TRUE(snapshot(helperIR("state"), Key, Old));
+  ASSERT_TRUE(snapshot(helperIR("value"), AfterKey, Next));
+  ASSERT_EQ(Key, AfterKey);
+  ASSERT_TRUE(emit(helperIR("state"), Retained));
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Retained), bytes(Old),
+                                       bytes(Next), Out));
+  ASSERT_TRUE(emit(helperIR("state", true), Before));
+  ASSERT_TRUE(emit(helperIR("value", true), After));
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Before), bytes(Old), bytes(Next),
+                                     Out));
+  EXPECT_EQ(Out, After);
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(After), bytes(Next), bytes(Old),
+                                     Out));
+  EXPECT_EQ(Out, Before);
+  Bytes Wrong = Next;
+  auto Pos = bytes(Wrong).find(".helper.");
+  ASSERT_NE(Pos, StringRef::npos);
+  Wrong[Pos] = '!';
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Before), bytes(Old), bytes(Wrong),
+                                       Out));
+  Wrong = Next;
+  Pos = bytes(Wrong).find("check_value");
+  ASSERT_NE(Pos, StringRef::npos);
+  Wrong[Pos + 6] = 'b';
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Before), bytes(Old), bytes(Wrong),
+                                       Out));
+
+  Pos = bytes(Before).find("check_state");
+  ASSERT_NE(Pos, StringRef::npos);
+  ASSERT_LT(Pos + 11, Before.size());
+  Before[Pos + 11] = '!';
+  EXPECT_FALSE(ohm::rebindTraitImports(bytes(Before), bytes(Old), bytes(Next),
+                                       Out));
+}
+
 static std::string withStatic(StringRef Symbol, unsigned Open,
                               unsigned CallColumn = 4) {
   auto IR = withLines("consume", 80, 'a');

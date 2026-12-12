@@ -54,6 +54,13 @@ LLVM_ABI bool writeProjectedDwarfImportCertificate(
     const Module &M, raw_ostream &Out,
     function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations);
 
+/// The import cache can also bind one single-use local helper separately.
+/// Its display and linkage name must be exclusive to its own subprogram.
+LLVM_ABI bool writeProjectedDwarfHelperCertificate(
+    const Module &M, raw_ostream &Out,
+    function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations,
+    const Function *Helper);
+
 class BitcodeWriter {
   friend bool writeProjectedMachineInput(
       const Module &, SmallVectorImpl<char> &,
@@ -68,9 +75,10 @@ class BitcodeWriter {
                        MachineUseState *Uses = nullptr,
                        function_ref<StringRef(const Function &)> Name = {});
 
-  friend bool writeProjectedDwarfImportCertificate(
+  friend bool writeProjectedDwarfHelperCertificate(
       const Module &M, raw_ostream &Out,
-      function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations);
+      function_ref<StringRef(const GlobalObject &)> GetName,
+      bool OmitAsmLocations, const Function *Helper);
   friend bool writeClosedDwarfLineCertificateV1(const Module &, raw_ostream &);
 
   std::unique_ptr<BitstreamWriter> Stream;

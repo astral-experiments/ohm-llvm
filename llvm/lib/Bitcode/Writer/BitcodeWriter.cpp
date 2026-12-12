@@ -1769,7 +1769,10 @@ void ModuleBitcodeWriter::writeModuleInfo() {
     //             prefixdata, personalityfn, DSO_Local, addrspace,
     //             partition_strtab, partition_size, prefalign]
     StringRef Name =
-        DeclarationName && F.isDeclaration() ? DeclarationName(F) : F.getName();
+        DeclarationName && (F.isDeclaration() ||
+                            (LineCertificate && LineCertificate->isHelper(F)))
+            ? DeclarationName(F)
+            : F.getName();
     Vals.push_back(addToStrtab(Name));
     Vals.push_back(Name.size());
     Vals.push_back(VE.getTypeID(F.getFunctionType()));
@@ -5951,11 +5954,19 @@ bool llvm::writeProjectedDwarfLineCertificate(
 bool llvm::writeProjectedDwarfImportCertificate(
     const Module &M, raw_ostream &Out,
     function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations) {
+  return writeProjectedDwarfHelperCertificate(M, Out, GetName,
+                                               OmitAsmLocations, nullptr);
+}
+
+bool llvm::writeProjectedDwarfHelperCertificate(
+    const Module &M, raw_ostream &Out,
+    function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations,
+    const Function *Helper) {
   if (!M.isMaterialized() || !M.getTargetTriple().isOSBinFormatELF() ||
       !preserveUseListOrder(true))
     return false;
   DwarfLineCertificate Certificate;
-  if (!Certificate.prepare(M))
+  if (!Certificate.prepare(M, Helper))
     return false;
   if (OmitAsmLocations)
     Certificate.omitAsmLocations(M.getContext());
