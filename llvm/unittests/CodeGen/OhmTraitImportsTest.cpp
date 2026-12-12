@@ -476,6 +476,50 @@ TEST(OhmTraitImports, BindsOnlyTheCompleteGetter) {
                                        Out));
 }
 
+TEST(OhmTraitImports, ChecksManyMovedTailsInOneScan) {
+  auto Example = [](char First) {
+    auto IR = withAccessor(First);
+    for (unsigned I = 1; I != 16; ++I) {
+      auto Item = withAccessor(First + I);
+      Item.erase(0, Item.find("@anon.1 ="));
+      auto Begin = Item.find("@global =");
+      Item.erase(Begin, Item.find("define internal ptr") - Begin);
+      for (std::string Name : {"@anon.1", "@table", "@_Rgetter", "@_Rmaker"}) {
+        size_t Pos = 0;
+        while ((Pos = Item.find(Name, Pos)) != std::string::npos) {
+          Pos += Name.size();
+          Item.insert(Pos++, 1, 'a' + I);
+        }
+      }
+      IR += Item;
+    }
+    return IR + "@pad = constant [4194304 x i8] zeroinitializer, align 8\n";
+  };
+  auto Before = Example('A');
+  auto After = Example('a');
+  Bytes Key, Old, NextKey, Next, Object, Fresh, Out;
+  ASSERT_TRUE(snapshot(Before, Key, Old));
+  ASSERT_TRUE(snapshot(After, NextKey, Next));
+  ASSERT_EQ(Key, NextKey);
+  ASSERT_TRUE(emit(Before, Object, true, true));
+  ASSERT_TRUE(emit(After, Fresh, true, true));
+  ASSERT_GT(Object.size(), (64u << 20) / 16);
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Object), bytes(Old), bytes(Next),
+                                      Out));
+  EXPECT_EQ(Out, Fresh);
+
+  // Even unaligned matches in unrelated data can invalidate the proof.
+  auto Pad = bytes(Object).find(std::string(4096, '\0'));
+  ASSERT_NE(Pad, StringRef::npos);
+  Pad += 127;
+  for (char Line : {'A', 'a'}) {
+    Object[Pad] = 6;
+    Object[Pad + 8] = Line;
+    EXPECT_FALSE(ohm::rebindTraitImports(bytes(Object), bytes(Old), bytes(Next),
+                                         Out));
+  }
+}
+
 TEST(OhmTraitImports, KeepsPotentiallyFoldedAccessorLinesExact) {
   for (StringRef Extra : {
            "  store ptr %addr, ptr @global\n",
