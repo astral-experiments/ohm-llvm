@@ -890,11 +890,12 @@ std::string earlyIndexChecksum(StringRef Early, StringRef Machine) {
   frame(H, Machine);
   return toHex(H.final(), true);
 }
-// The index contains only a suggested import roster. Bind it to the
-// projected machine input before loading the checked object. An arbitrary
-// or stale roster cannot authorize a hit.
+// The index only suggests a binding. Authenticate its entire import roster
+// and any ordered line words against the projected machine input before
+// reading the checked object. A stale hint cannot authorize a hit.
 struct MachineImports {
   SmallVector<char, 0> Names;
+  SmallVector<MachineCaller, 0> Callers;
   std::string Key;
   std::string Hint;
 
@@ -910,14 +911,29 @@ struct MachineImports {
     SmallVector<char, 0> Bytes;
     // Preserve the original cache format on an ineligible or incomplete
     // projection. Only assign Hint after serializing the complete module.
-    if (!ohm::writeMachineImportSignature(M, Bytes, Names))
-      return exactObjectKey(M, I, Target);
+    if (!ohm::writeMachineImportSignature(M, Bytes, Names, Callers)) {
+      Names.clear();
+      Callers.clear();
+      Bytes.clear();
+      if (!writeMachineCallerInput(M, Bytes, {}, Callers))
+        return exactObjectKey(M, I, Target);
+    }
     BLAKE3 H;
-    frame(H, "ohm-machine-imports-v1");
+    frame(H, Callers.empty() ? "ohm-machine-imports-v1"
+                             : "ohm-machine-callers-v1");
     frame(H, I.Namespace);
     frame(H, Target);
     frame(H, M.getModuleIdentifier());
     frame(H, StringRef(Bytes.data(), Bytes.size()));
+    // The bitcode binds the filename, length, column and all references.
+    // Separately bind the order of selected globals so a real zero line
+    // outside this list can never stand in for a projected word.
+    for (const MachineCaller &C : Callers) {
+      frame(H, C.Global);
+      char Word[4];
+      support::endian::write32le(Word, C.Line);
+      Names.append(Word, Word + sizeof(Word));
+    }
     Key = toHex(H.final(), true);
     Hint = joinPath(I.Entries, "llvmcache-" + Key);
     return forNames(names());
@@ -934,8 +950,27 @@ struct MachineImports {
     if (!Saved)
       return false;
     StringRef Object = exactObjectPayload(Saved->getBuffer(), Old);
-    return !Object.empty() && ohm::rebindMachineImports(
-        Object, Roster, names(), Output);
+    size_t Words = Callers.size() * 4;
+    if (Object.empty() || Roster.size() < Words)
+      return false;
+    // Keep the two independent ELF proofs separate. At most one part of
+    // the binding may change. The other must agree byte for byte.
+    StringRef OldLines = Roster.take_back(Words);
+    StringRef OldImports = Roster.drop_back(Words);
+    StringRef Imports = names().drop_back(Words);
+    if (OldLines == names().take_back(Words))
+      return ohm::rebindMachineImports(Object, OldImports, Imports, Output);
+    if (OldImports != Imports)
+      return false;
+    SmallVector<ohm::RuntimeLocationChange, 8> Changes;
+    for (const MachineCaller &C : Callers) {
+      uint32_t Line = support::endian::read32le(OldLines.data());
+      OldLines = OldLines.drop_front(4);
+      if (Line != C.Line)
+        Changes.push_back(
+            {C.Global, C.FileGlobal, C.File, Line, C.Line, C.Column});
+    }
+    return ohm::rebaseMachineLocations(Object, Changes, Output);
   }
 };
 
