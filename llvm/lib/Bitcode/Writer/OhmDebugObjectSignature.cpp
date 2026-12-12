@@ -6,6 +6,7 @@
 #include "DebugObjectSourceMap.h"
 #include "OhmCallerLocationProof.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/SHA256.h"
@@ -13,6 +14,55 @@
 #include <cstring>
 #include <optional>
 using namespace llvm;
+
+bool llvm::writeMachineCallerInput(
+    const Module &M, SmallVectorImpl<char> &Buffer,
+    function_ref<StringRef(const Function &)> Name,
+    SmallVectorImpl<MachineCaller> &Callers) {
+  if (M.getNamedMetadata("llvm.dbg.cu") || !M.getModuleInlineAsm().empty())
+    return false;
+  DebugObjectSourceMap Map;
+  for (const GlobalVariable &G : M.globals()) {
+    auto R = ohm_location::readRecord(G);
+    if (!R || !R->HasColumn || !R->Path.ends_with(".rs") ||
+        !G.getName().starts_with("anon.") ||
+        !R->File->getName().starts_with("anon.") ||
+        !G.getInitializer()->hasOneUse() ||
+        G.getInitializer()->isUsedByMetadata() || G.use_empty())
+      continue;
+
+    // Do not rely on an earlier source-level classification. In the actual
+    // machine input we must pass the address directly to an ordinary Rust
+    // declaration. Even a local forwarding function is out of scope.
+    if (!all_of(G.uses(), [](const Use &U) {
+          const Function *F;
+          unsigned I;
+          return ohm_location::passedToCallee(U, F, I) && F->isDeclaration() &&
+                 cast<CallBase>(U.getUser())->getFunctionType() ==
+                     F->getFunctionType();
+        }))
+      continue;
+
+    std::string Tail = R->Tail->getAsString().str();
+    uint32_t Line = support::endian::read32le(Tail.data() + 8);
+    uint32_t Column = support::endian::read32le(Tail.data() + 12);
+    if (!Line || !Column)
+      continue;
+    if (Callers.size() == 4096)
+      return false;
+
+    // ValueEnumerator rejects references to these bytes outside the
+    // selected initializers. Preserve the column, filename and every use.
+    support::endian::write32le(Tail.data() + 8, 0);
+    Map.CallerTails.try_emplace(R->Tail, std::move(Tail));
+    Map.CallerInitializers.insert(G.getInitializer());
+    Callers.push_back(
+        {G.getName(), R->File->getName(), R->Path, Line, Column});
+  }
+  return !Callers.empty() &&
+         BitcodeWriter::writeObjectInput(M, Buffer, &Map,
+                                         /*AllowMachineOnlyUses=*/true, Name);
+}
 
 namespace {
 using Key = std::pair<std::string, std::string>;

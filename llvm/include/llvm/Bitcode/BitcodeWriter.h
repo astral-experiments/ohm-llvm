@@ -32,6 +32,21 @@ class raw_ostream;
 struct DebugObjectSourceMap;
 struct MachineUseState;
 
+/// One immutable Rust caller record, in module global order.
+struct MachineCaller {
+  StringRef Global, FileGlobal, File;
+  uint32_t Line, Column;
+};
+
+/// Serialize a closed, no-debug machine input with selected caller lines
+/// projected out. The caller must exclude inline assembly, authenticate the
+/// original words and validate the actual ELF references before rebinding.
+/// This proof is for final machine emission only, never for optimization.
+LLVM_ABI bool writeMachineCallerInput(
+    const Module &M, SmallVectorImpl<char> &Buffer,
+    function_ref<StringRef(const Function &)> Name,
+    SmallVectorImpl<MachineCaller> &Callers);
+
 /// Write a closed line certificate with projected declaration names.
 LLVM_ABI bool writeProjectedDwarfLineCertificate(
     const Module &M, raw_ostream &Out,
@@ -61,6 +76,10 @@ LLVM_ABI bool writeProjectedDwarfImportCertificate(
     function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations);
 
 class BitcodeWriter {
+  friend bool writeMachineCallerInput(
+      const Module &, SmallVectorImpl<char> &,
+      function_ref<StringRef(const Function &)>,
+      SmallVectorImpl<MachineCaller> &);
   friend bool writeProjectedOptimizerInput(
       const Module &, SmallVectorImpl<char> &,
       function_ref<StringRef(const Function &)>);
