@@ -23,6 +23,229 @@
 #include "llvm/DebugInfo/DWARF/OhmDwarfRebase.h"
 #include "llvm/Support/raw_ostream.h"
 using namespace llvm;
+// The integrated assembler places direct, unused aliases in one contiguous
+// run of external symbols in module order. Their instruction and data
+// sections belong to the definitions, not to the aliases. Rebuild the two
+// tables and repair every reference to a shifted symbol. Accept only the
+// x86-64 section layout whose complete index consumers are handled here.
+bool llvm::ohm::rebindMachineAliases(StringRef Object, unsigned OldCount,
+                                     ArrayRef<MachineAlias> Aliases,
+                                     SmallVectorImpl<char> &Output) {
+  using Header = object::ELF64LE::Ehdr;
+  using Section = object::ELF64LE::Shdr;
+  using Symbol = object::ELF64LE::Sym;
+  using Relocation = object::ELF64LE::Rela;
+  if (OldCount < 3 || OldCount > 16384 || Aliases.size() < 3 ||
+      Aliases.size() > 16384 || Object.size() < sizeof(Header) ||
+      Object.size() > (128u << 20))
+    return false;
+  Header H;
+  memcpy(&H, Object.data(), sizeof(H));
+  if (!H.checkMagic() || H.getFileClass() != ELF::ELFCLASS64 ||
+      H.getDataEncoding() != ELF::ELFDATA2LSB || H.e_type != ELF::ET_REL ||
+      H.e_machine != ELF::EM_X86_64 || H.e_ehsize != sizeof(H) || H.e_flags ||
+      H.e_version != ELF::EV_CURRENT || H.e_entry || H.e_phnum || H.e_phoff ||
+      H.e_shentsize != sizeof(Section) || H.e_shoff < sizeof(H) ||
+      H.e_shoff >= Object.size() ||
+      Object.size() - H.e_shoff != size_t(H.e_shnum) * sizeof(Section) ||
+      !H.e_shstrndx || H.e_shstrndx >= H.e_shnum ||
+      H.e_shnum >= ELF::SHN_LORESERVE)
+    return false;
+  SmallVector<Section, 0> Sections(H.e_shnum);
+  memcpy(Sections.data(), Object.data() + H.e_shoff, Object.size() - H.e_shoff);
+  auto &Strings = Sections[H.e_shstrndx];
+  auto &Symtab = Sections.back();
+  Section Empty{};
+  if (memcmp(&Sections.front(), &Empty, sizeof(Section)) ||
+      Strings.sh_addralign != 1 || Strings.sh_link || Strings.sh_info ||
+      Symtab.sh_addralign != 8 || Symtab.sh_offset % 8 ||
+      Strings.sh_type != ELF::SHT_STRTAB || Strings.sh_flags ||
+      Strings.sh_offset > H.e_shoff ||
+      Strings.sh_size > H.e_shoff - Strings.sh_offset ||
+      alignTo(Strings.sh_offset + Strings.sh_size, 8) != H.e_shoff ||
+      Symtab.sh_type != ELF::SHT_SYMTAB || Symtab.sh_flags ||
+      Symtab.sh_link != H.e_shstrndx || Symtab.sh_entsize != sizeof(Symbol) ||
+      Symtab.sh_size % sizeof(Symbol) || Symtab.sh_offset < sizeof(H) ||
+      Symtab.sh_offset > Strings.sh_offset ||
+      Symtab.sh_size > Strings.sh_offset - Symtab.sh_offset)
+    return false;
+  const unsigned Count = Symtab.sh_size / sizeof(Symbol);
+  if (Count < OldCount || Count > (1u << 18) || !Symtab.sh_info ||
+      Symtab.sh_info > Count)
+    return false;
+  auto Table = Object.substr(Strings.sh_offset, Strings.sh_size);
+  if (Table.empty() || Table.front() || Table.back())
+    return false;
+  // Bound work even for heavily shared string-table suffixes.
+  uint64_t Budget = 64u << 20;
+  auto lookup = [&](unsigned Offset) -> std::optional<StringRef> {
+    if (Offset >= Table.size())
+      return std::nullopt;
+    StringRef Tail = Table.drop_front(Offset);
+    size_t End = Tail.take_front(Budget).find(char(0));
+    if (End == StringRef::npos)
+      return std::nullopt;
+    Budget -= End + 1;
+    return Tail.take_front(End);
+  };
+  SmallVector<StringRef, 0> SectionNames;
+  for (auto [I, S] : enumerate(Sections)) {
+    auto Name = lookup(S.sh_name);
+    if (!Name || (I && !Name->starts_with(".")) ||
+        (S.sh_flags & ELF::SHF_LINK_ORDER))
+      return false;
+    SectionNames.push_back(*Name);
+  }
+  SmallVector<Symbol, 0> Symbols(Count);
+  memcpy(Symbols.data(), Object.data() + Symtab.sh_offset, Symtab.sh_size);
+  SmallVector<StringRef, 0> Names;
+  DenseMap<StringRef, unsigned> Indices;
+  for (auto [I, S] : enumerate(Symbols)) {
+    auto N = lookup(S.st_name);
+    if (!N || (S.getBinding() == ELF::STB_LOCAL) != (I < Symtab.sh_info) ||
+        N->contains('@') || S.st_shndx == ELF::SHN_XINDEX ||
+        (!N->empty() && !Indices.try_emplace(*N, I).second))
+      return false;
+    Names.push_back(*N);
+  }
+  unsigned Begin = Indices.lookup(Aliases.front().Name);
+  if (!Begin || Begin < Symtab.sh_info || Begin > Count - OldCount)
+    return false;
+  unsigned End = Begin + OldCount;
+  auto InRun = [=](unsigned I) { return Begin <= I && I < End; };
+  auto Function = [&](unsigned I) {
+    const auto &S = Symbols[I];
+    return S.getBinding() == ELF::STB_GLOBAL && S.getType() == ELF::STT_FUNC &&
+           S.st_other == ELF::STV_DEFAULT && !S.st_value && S.st_size &&
+           S.st_shndx && S.st_shndx < Sections.size() &&
+           Sections[S.st_shndx].sh_type == ELF::SHT_PROGBITS &&
+           Sections[S.st_shndx].sh_flags ==
+               (ELF::SHF_ALLOC | ELF::SHF_EXECINSTR) &&
+           S.st_size == Sections[S.st_shndx].sh_size;
+  };
+  // Prove the entire run, including its boundaries. Each old alias has
+  // exactly one definition outside the run, in a named function section.
+  // A shifted, shortened or interrupted run cannot consume a real function.
+  SmallVector<unsigned, 0> Owners(Sections.size(), 0);
+  for (unsigned I = Symtab.sh_info; I != Count; ++I) {
+    if (InRun(I) || Symbols[I].getType() != ELF::STT_FUNC)
+      continue;
+    auto Sec = Symbols[I].st_shndx;
+    if (!Function(I) || Owners[Sec])
+      return false;
+    StringRef N = SectionNames[Sec];
+    if (!N.consume_front(".text."))
+      return false;
+    N.consume_front("unlikely.");
+    if (N != Names[I])
+      return false;
+    Owners[Sec] = I;
+  }
+  for (unsigned I = Begin; I != End; ++I)
+    if (!Names[I].starts_with("_R") || !Function(I) ||
+        !Owners[Symbols[I].st_shndx])
+      return false;
+  int Delta = int(Aliases.size()) - int(OldCount);
+  int Shift = Delta * int(sizeof(Symbol));
+  auto Adjust = [&](uint32_t &I) {
+    if (I >= Count || InRun(I))
+      return false;
+    if (I >= End)
+      I += Delta;
+    return true;
+  };
+  SmallVector<char, 0> Bytes;
+  Bytes.append(Object.begin(), Object.begin() + Symtab.sh_offset);
+  StringTableBuilder Builder(StringTableBuilder::ELF);
+  SmallVector<StringRef, 0> NewNames;
+  auto Add = [&](Symbol S, StringRef Name) {
+    Bytes.append(reinterpret_cast<const char *>(&S),
+                 reinterpret_cast<const char *>(&S) + sizeof(S));
+    NewNames.push_back(Name);
+    if (!Name.empty())
+      Builder.add(Name);
+  };
+  for (unsigned I = 0; I < Begin; ++I)
+    Add(Symbols[I], Names[I]);
+  DenseSet<StringRef> NewAliases;
+  for (const auto &[Name, Target] : Aliases) {
+    auto I = Indices.lookup(Target);
+    if (!Name.starts_with("_R") || Name.size() > 4096 ||
+        !llvm::all_of(Name,
+                      [](unsigned char C) { return isAlnum(C) || C == '_'; }) ||
+        !NewAliases.insert(Name).second || !I || InRun(I) || !Function(I) ||
+        (Indices.contains(Name) && !InRun(Indices.lookup(Name))))
+      return false;
+    Add(Symbols[I], Name);
+  }
+  for (unsigned I = End; I < Count; ++I)
+    Add(Symbols[I], Names[I]);
+  uint64_t Next = Symtab.sh_offset + Symtab.sh_size;
+  for (auto [I, S] : enumerate(Sections)) {
+    if (I)
+      Builder.add(SectionNames[I]);
+    if (!I || &S == &Strings || &S == &Symtab)
+      continue;
+    if (S.sh_type == ELF::SHT_RELA) {
+      if (S.sh_offset != Next || S.sh_size > Strings.sh_offset - Next ||
+          S.sh_entsize != sizeof(Relocation) ||
+          S.sh_size % sizeof(Relocation) || S.sh_link != Sections.size() - 1 ||
+          !S.sh_info || S.sh_info >= Sections.size() || S.sh_addralign != 8 ||
+          (Sections[S.sh_info].sh_type != ELF::SHT_PROGBITS &&
+           Sections[S.sh_info].sh_type != ELF::SHT_X86_64_UNWIND))
+        return false;
+      S.sh_offset += Shift;
+      uint64_t Limit = Next + S.sh_size;
+      for (; Next < Limit; Next += sizeof(Relocation)) {
+        Relocation R;
+        memcpy(&R, Object.data() + Next, sizeof(R));
+        uint32_t Sym = R.getSymbol(false);
+        if (R.r_offset >= Sections[S.sh_info].sh_size || !Adjust(Sym))
+          return false;
+        R.setSymbol(Sym, false);
+        auto *Data = reinterpret_cast<const char *>(&R);
+        Bytes.append(Data, Data + sizeof(R));
+      }
+      continue;
+    }
+    if (S.sh_offset < sizeof(H) || S.sh_offset > Symtab.sh_offset ||
+        S.sh_size > Symtab.sh_offset - S.sh_offset)
+      return false;
+    if (S.sh_type == ELF::SHT_GROUP) {
+      uint32_t Index = S.sh_info;
+      if (S.sh_entsize != 4 || S.sh_size < 8 || S.sh_size % 4 ||
+          S.sh_link != Sections.size() - 1 || !Index || !Adjust(Index))
+        return false;
+      S.sh_info = Index;
+    } else if (S.sh_link || (S.sh_type != ELF::SHT_PROGBITS &&
+                             S.sh_type != ELF::SHT_X86_64_UNWIND))
+      return false;
+  }
+  if (Next != Strings.sh_offset)
+    return false;
+  Builder.finalize();
+  if (Builder.getSize() > (128u << 20))
+    return false;
+  for (auto [I, Name] : enumerate(NewNames))
+    support::endian::write32le(Bytes.data() + Symtab.sh_offset +
+                                   I * sizeof(Symbol),
+                               Name.empty() ? 0 : Builder.getOffset(Name));
+  for (auto [I, Name] : enumerate(SectionNames))
+    if (!Name.empty())
+      Sections[I].sh_name = Builder.getOffset(Name);
+  Symtab.sh_size += Shift;
+  Strings.sh_offset = Bytes.size();
+  Strings.sh_size = Builder.getSize();
+  H.e_shoff = alignTo(Bytes.size() + Builder.getSize(), 8);
+  Bytes.resize(H.e_shoff + Sections.size() * sizeof(Section), 0);
+  Builder.write(reinterpret_cast<uint8_t *>(Bytes.data() + Strings.sh_offset));
+  memcpy(Bytes.data(), &H, sizeof(H));
+  memcpy(Bytes.data() + H.e_shoff, Sections.data(),
+         Sections.size() * sizeof(Section));
+  Output.swap(Bytes);
+  return true;
+}
+
 namespace {
 // The closed DWARF line certificate starts with the compilation directory
 // and a digest of the ordered IR, optimizer context and relative positions.

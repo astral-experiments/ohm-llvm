@@ -8,6 +8,7 @@
 
 #include "../../lib/CodeGen/OhmTraitImports.h"
 #include "llvm/AsmParser/Parser.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -350,6 +351,143 @@ static std::string helperIR(StringRef Word, bool Inlined = false) {
           "!17 = !DILocation(line: 31, column: 3, scope: !12" + At + ")\n"
           "!18 = !DILocation(line: 32, column: 3, scope: !12" + At + ")\n")
       .str();
+}
+
+static std::string aliasesIR(bool Extra) {
+  std::string IR = R"(
+target triple = "x86_64-unknown-linux-gnu"
+declare void @__gxx_personality_v0()
+declare void @use(ptr)
+define void @_Rbody(ptr %p) unnamed_addr uwtable personality ptr @__gxx_personality_v0 {
+  invoke void @use(ptr %p) to label %done unwind label %unwind
+done:
+  ret void
+unwind:
+  %l = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %l
+}
+@_Rfirst = unnamed_addr alias void (ptr), ptr @_Rbody
+@_Rsecond = unnamed_addr alias void (ptr), ptr @_Rbody
+)";
+  if (Extra)
+    IR += "@_Rextra = unnamed_addr alias void (ptr), ptr @_Rbody\n";
+  IR += "@_Rthird = unnamed_addr alias void (ptr), ptr @_Rbody\n";
+  return IR;
+}
+
+TEST(OhmTraitImports, AddsAndRemovesOnlyUnreferencedAliases) {
+  LLVMContext C1, C2;
+  auto Before = read(C1, aliasesIR(false));
+  auto After = read(C2, aliasesIR(true));
+  ASSERT_TRUE(Before && After);
+  SmallVector<MachineAlias> OldNames, NewNames;
+  Bytes Old, New, A, B, Output;
+  ASSERT_TRUE(writeMachineAliasInput(*Before, Old, OldNames));
+  ASSERT_TRUE(writeMachineAliasInput(*After, New, NewNames));
+  ASSERT_EQ(Old, New);
+  ASSERT_EQ(OldNames.size(), 3u);
+  ASSERT_EQ(NewNames.size(), 4u);
+  ASSERT_TRUE(emit(aliasesIR(false), A, true, true));
+  ASSERT_TRUE(emit(aliasesIR(true), B, true, true));
+  ASSERT_NE(A, B);
+  ASSERT_TRUE(
+      ohm::rebindMachineAliases(bytes(A), OldNames.size(), NewNames, Output));
+  EXPECT_EQ(Output, B);
+  ASSERT_TRUE(
+      ohm::rebindMachineAliases(bytes(B), NewNames.size(), OldNames, Output));
+  EXPECT_EQ(Output, A);
+
+  EXPECT_FALSE(ohm::rebindMachineAliases(bytes(B), 0, OldNames, Output));
+  EXPECT_FALSE(
+      ohm::rebindMachineAliases(bytes(B).drop_back(), 4, OldNames, Output));
+  EXPECT_FALSE(ohm::rebindMachineAliases(bytes(B), 3, OldNames, Output));
+  EXPECT_FALSE(ohm::rebindMachineAliases(bytes(A), 4, NewNames, Output));
+  NewNames[2].Name = "_Rsecond";
+  EXPECT_FALSE(ohm::rebindMachineAliases(bytes(A), 3, NewNames, Output));
+  NewNames[2].Name = "_Rbody";
+  EXPECT_FALSE(ohm::rebindMachineAliases(bytes(A), 3, NewNames, Output));
+}
+
+TEST(OhmTraitImports, RequiresContiguousOwnedAliasRun) {
+  using Header = object::ELF64LE::Ehdr;
+  using Section = object::ELF64LE::Shdr;
+  using Symbol = object::ELF64LE::Sym;
+  LLVMContext C;
+  auto IR = aliasesIR(true) + "define void @_Rother(ptr %p) { ret void }\n";
+  auto M = read(C, IR);
+  ASSERT_TRUE(M);
+  SmallVector<MachineAlias> Names;
+  Bytes Key, A, Output;
+  ASSERT_TRUE(writeMachineAliasInput(*M, Key, Names));
+  ASSERT_TRUE(emit(IR, A, true, true));
+  ASSERT_TRUE(ohm::rebindMachineAliases(bytes(A), 4, Names, Output));
+  ASSERT_EQ(Output, A);
+
+  // Put a real external function in the middle of the alias run.
+  Header H;
+  memcpy(&H, A.data(), sizeof(H));
+  auto Get = [&](unsigned I) {
+    Section S;
+    memcpy(&S, A.data() + H.e_shoff + I * sizeof(S), sizeof(S));
+    return S;
+  };
+  Section Strings = Get(H.e_shstrndx);
+  Section Symtab = Get(H.e_shnum - 1);
+  char *Other = nullptr, *Extra = nullptr;
+  for (size_t I = 0; I < Symtab.sh_size; I += sizeof(Symbol)) {
+    auto *P = A.data() + Symtab.sh_offset + I;
+    Symbol S;
+    memcpy(&S, P, sizeof(S));
+    StringRef N(A.data() + Strings.sh_offset + S.st_name);
+    if (N == "_Rother")
+      Other = P;
+    if (N == "_Rextra")
+      Extra = P;
+  }
+  ASSERT_TRUE(Other && Extra);
+  std::swap_ranges(Other, Other + sizeof(Symbol), Extra);
+  EXPECT_FALSE(ohm::rebindMachineAliases(bytes(A), 4, Names, Output));
+}
+
+TEST(OhmTraitImports, KeepsAliasTargetsAndAllOtherUsesExact) {
+  auto Key = [](StringRef IR) {
+    LLVMContext C;
+    auto M = read(C, IR);
+    SmallVector<MachineAlias> Names;
+    Bytes B;
+    if (!M || !writeMachineAliasInput(*M, B, Names))
+      return Bytes{};
+    return B;
+  };
+  auto IR = aliasesIR(true);
+  auto K = Key(IR);
+  ASSERT_FALSE(K.empty());
+  EXPECT_TRUE(Key(IR + "@x = constant ptr @_Rextra\n").empty());
+  EXPECT_TRUE(Key(IR + "@x = constant ptr @_Rbody\n").empty());
+  EXPECT_TRUE(Key(IR + R"(module asm ".set _Rsymbol, _Rbody")").empty());
+  EXPECT_TRUE(Key(IR + R"(
+define void @f() {
+  call void asm sideeffect "", ""()
+  ret void
+}
+)")
+                  .empty());
+  EXPECT_TRUE(Key(IR + "!named = !{!0}\n!0 = !{ptr @_Rextra}\n").empty());
+  EXPECT_TRUE(Key(IR + "@_Rnested = alias void (ptr), ptr @_Rextra\n").empty());
+  auto Changed = IR;
+  Changed.replace(Changed.find("unnamed_addr uwtable"), 20,
+                  "unnamed_addr noinline uwtable");
+  EXPECT_NE(Key(Changed), K);
+  Changed = IR;
+  Changed.replace(Changed.find("@_Rsecond"), 9, "@_Rnew");
+  EXPECT_NE(K, Key(Changed));
+  Changed = IR;
+  Changed.replace(Changed.find("invoke void @use(ptr %p)"), 24,
+                  "invoke void @use(ptr null)");
+  EXPECT_NE(K, Key(Changed));
+  Changed = IR;
+  Changed.replace(Changed.find("@_Rextra"), 8, "@\"_Rextra@V1\"");
+  EXPECT_TRUE(Key(Changed).empty());
 }
 
 TEST(OhmTraitImports, RequiresExclusiveLocalMethodNames) {

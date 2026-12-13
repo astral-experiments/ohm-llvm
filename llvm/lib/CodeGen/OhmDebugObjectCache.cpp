@@ -937,6 +937,70 @@ struct MachineImports {
   }
 };
 
+// Work after O1, when the optimizer has already merged identical external
+// helpers. Only the additional names can differ. Leave the optimizer and
+// the ordinary debug cache entirely alone on unsupported inputs.
+std::optional<bool> runAliasObjectCache(Module &M, CodeGenTargetMachineImpl &TM,
+                                        raw_svector_ostream &Out,
+                                        function_ref<bool()> Emit) {
+  if (M.alias_size() < 256 || !M.getNamedMetadata("llvm.dbg.cu") ||
+      TM.getOptLevel() != CodeGenOptLevel::Less ||
+      TM.getTargetTriple() != M.getTargetTriple() ||
+      M.getTargetTriple().getArch() != Triple::x86_64 ||
+      !M.getTargetTriple().isOSLinux() ||
+      !M.getTargetTriple().isOSBinFormatELF())
+    return std::nullopt;
+  auto &I = invocation(/*ForLineObjects=*/true);
+  auto &Ctx = M.getContext();
+  const auto *DH = Ctx.getDiagHandlerPtr();
+  if (I.Root.empty() || I.WithoutDebug || !DH || DH->HasErrors ||
+      DH->isAnyRemarkEnabled() || Ctx.getMainRemarkStreamer() ||
+      Ctx.getLLVMRemarkStreamer() || !I.imagesUnchanged() ||
+      !ordinaryModule(M, false))
+    return std::nullopt;
+  DiagnosticObservation Diagnostics(Ctx);
+  SmallVector<MachineAlias, 0> Aliases;
+  SmallVector<char, 0> Input;
+  if (!writeMachineAliasInput(M, Input, Aliases) ||
+      Diagnostics.hasDiagnostics())
+    return std::nullopt;
+  BLAKE3 H;
+  frame(H, "ohm-machine-aliases-v1");
+  frame(H, I.Namespace);
+  frame(H, machineTarget(M, TM));
+  frame(H, M.getModuleIdentifier());
+  frame(H, StringRef(Input.data(), Input.size()));
+  auto Key = toHex(H.final(), true);
+  auto Path = joinPath(I.Entries, "llvmcache-" + Key);
+  constexpr StringLiteral Header("OHMALIA1");
+  if (auto Saved = readPrivate(Path, MaxOrigin)) {
+    auto Record = exactObjectPayload(Saved->getBuffer(), Key, Header);
+    SmallVector<char, 0> Rebound;
+    if (Record.size() > 4 &&
+        ohm::rebindMachineAliases(
+            Record.drop_back(4),
+            support::endian::read32le(Record.take_back(4).data()), Aliases,
+            Rebound) &&
+        I.imagesUnchanged()) {
+      Out << StringRef(Rebound.data(), Rebound.size());
+      event(M.getModuleIdentifier(), "machine-alias-hit");
+      return false;
+    }
+  }
+  bool Changed = Emit();
+  auto Object = Out.str();
+  if (Diagnostics.hasDiagnostics() || Object.size() > (128u << 20) ||
+      !I.imagesUnchanged())
+    return Changed;
+  std::string Record = Object.str();
+  char Count[4];
+  support::endian::write32le(Count, Aliases.size());
+  Record.append(Count, 4);
+  if (saveCheckedObject(Path, Key, Record, Header))
+    event(M.getModuleIdentifier(), "machine-alias-committed");
+  return Changed;
+}
+
 bool runExactObjectCache(Module &M, const Invocation &I, StringRef Target,
                          raw_svector_ostream &Out, function_ref<bool()> Emit) {
   LLVMContext &Ctx = M.getContext();
@@ -1073,8 +1137,13 @@ bool llvm::ohm::runDebugObjectCache(Module &M, CodeGenTargetMachineImpl &TM,
       !isLargeDebugObjectInput(M, !M.getNamedMetadata("llvm.dbg.cu")))
     return Emit();
   auto &I = invocation();
-  if (I.Root.empty() || !I.imagesUnchanged() ||
-      !ordinaryModule(M, I.WithoutDebug))
+  // Leave the ordinary machine cache in charge when eligible.
+  if (I.Root.empty()) {
+    if (auto Changed = runAliasObjectCache(M, TM, Out, Emit))
+      return *Changed;
+    return Emit();
+  }
+  if (!I.imagesUnchanged() || !ordinaryModule(M, I.WithoutDebug))
     return Emit();
   // Recording the outer line certificate requires observing instruction
   // selection and emission. Give this cache precedence over a leaf ticket.

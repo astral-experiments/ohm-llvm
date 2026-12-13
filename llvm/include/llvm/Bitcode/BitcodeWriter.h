@@ -32,6 +32,17 @@ class raw_ostream;
 struct DebugObjectSourceMap;
 struct MachineUseState;
 
+/// One emitted alias of an existing Rust function, in module order.
+struct MachineAlias {
+  StringRef Name, Target;
+};
+
+/// Serialize machine input without additional unreferenced aliases of
+/// functions already represented by two such aliases. The list is for
+/// a separately authenticated ELF symbol-table rewrite after optimization.
+LLVM_ABI bool writeMachineAliasInput(const Module &, SmallVectorImpl<char> &,
+                                     SmallVectorImpl<MachineAlias> &);
+
 /// Write a closed line certificate with projected declaration names.
 LLVM_ABI bool writeProjectedDwarfLineCertificate(
     const Module &M, raw_ostream &Out,
@@ -65,9 +76,13 @@ class BitcodeWriter {
   friend bool writeProjectedMachineInput(
       const Module &, SmallVectorImpl<char> &,
       function_ref<StringRef(const Function &)>);
-  static bool writeObjectInput(
-      const Module &, SmallVectorImpl<char> &, DebugObjectSourceMap *, bool,
-      function_ref<StringRef(const Function &)>);
+  friend bool writeMachineAliasInput(const Module &, SmallVectorImpl<char> &,
+                                     SmallVectorImpl<MachineAlias> &);
+  static bool
+  writeObjectInput(const Module &, SmallVectorImpl<char> &,
+                   DebugObjectSourceMap *, bool,
+                   function_ref<StringRef(const Function &)>,
+                   SmallVectorImpl<MachineAlias> *Aliases = nullptr);
   friend bool writeDebugObjectBitcode(const Module &, SmallVectorImpl<char> &,
                                       DebugObjectSourceMap *, bool);
   void writeModuleImpl(const Module &, bool, const ModuleSummaryIndex *, bool,

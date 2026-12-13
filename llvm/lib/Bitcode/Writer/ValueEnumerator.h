@@ -16,6 +16,7 @@
 #include "DebugObjectSourceMap.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/UniqueVector.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/UseListOrder.h"
@@ -42,6 +43,8 @@ class Value;
 class ValueSymbolTable;
 
 struct MachineUseState {
+  const DenseSet<const Value *> *Omit = nullptr;
+  bool omits(const Value *V) const { return Omit && Omit->contains(V); }
   bool Complete = false;
   bool OptimizerInput = false;
   SmallVector<uint64_t, 0> Leaves;
@@ -58,6 +61,7 @@ struct ValueEnumerationHints {
 
 class ValueEnumerator {
   unsigned OmittedAsmLocation;
+  const DenseSet<const Value *> *OmittedAliases;
   DebugObjectSourceMap *SourceMap = nullptr;
   unsigned getRawValueID(const Value *V) const;
 
@@ -191,6 +195,9 @@ public:
   void print(raw_ostream &OS, const MetadataMapType &Map,
              const char *Name) const;
 
+  bool omitsAlias(const Value *V) const {
+    return OmittedAliases && OmittedAliases->contains(V);
+  }
   unsigned getValueID(const Value *V) const;
   unsigned getAggregateOperandID(const Constant *C, unsigned Operand) const;
 
