@@ -709,6 +709,154 @@ static std::string withStatic(StringRef Symbol, unsigned Open,
 constexpr StringLiteral OldStatic("_RNvNtCs1_5types5rules7OLD_KEY");
 constexpr StringLiteral NewStatic("_RNvNtCs1_5types5rules3NEW");
 
+static std::string splitIR(bool Moved) {
+  auto S = withLines(Name, 80, 'a');
+  S += ("@" + OldStatic + " = external hidden global i32\n").str();
+  if (Moved)
+    S += ("@" + NewStatic + " = external hidden global i32\n").str();
+  S += "@_RNvNtCs1_5types5rules4TAIL = external hidden global i32\n"
+       "declare hidden void @_Rtake(ptr readonly)\n";
+  auto Use = [&](StringRef Owner, StringRef Static) {
+    S += ("define internal void @" + Owner +
+          "() {\n"
+          "call void @_Rtake(ptr readonly @" +
+          Static +
+          ")\n"
+          "ret void\n}\n")
+             .str();
+  };
+  Use("_Rone", OldStatic);
+  Use("_Rtwo", Moved ? NewStatic : OldStatic);
+  Use("_Rthree", OldStatic);
+  Use("_Rfour", "_RNvNtCs1_5types5rules4TAIL");
+  return S;
+}
+
+TEST(OhmTraitImports, SplitsOneStaticAtAnOwnedOperand) {
+  const auto Old = splitIR(false);
+  const auto New = splitIR(true);
+  LLVMContext C;
+  auto A = read(C, Old), B = read(C, New);
+  ASSERT_TRUE(A && B);
+  Bytes Before, Fresh, Out;
+  ASSERT_TRUE(emit(Old, Before, true, true));
+  ASSERT_TRUE(emit(New, Fresh, true, true));
+  std::string Saved, Ignore;
+  EXPECT_FALSE(ohm::splitDataStatic(*A, {}, {}, Saved, Out));
+  ASSERT_FALSE(Saved.empty());
+  ASSERT_TRUE(ohm::splitDataStatic(*B, bytes(Before), Saved, Ignore, Out));
+  EXPECT_EQ(Fresh, Out);
+}
+
+TEST(OhmTraitImports, SplitRestoresUseOrderOnHitMissAndRejection) {
+  auto State = [](Module &M) {
+    std::string IR;
+    raw_string_ostream Stream(IR);
+    M.print(Stream, nullptr, true);
+    SmallVector<const Value *, 0> Order;
+    for (auto &G : M.globals()) {
+      Order.push_back(&G);
+      for (auto *U : G.users())
+        Order.push_back(U);
+    }
+    return std::make_pair(IR, Order);
+  };
+  const auto Old = splitIR(false);
+  const auto New = splitIR(true);
+  LLVMContext C;
+  auto A = read(C, Old), B = read(C, New);
+  ASSERT_TRUE(A && B);
+  Bytes Before, Out;
+  ASSERT_TRUE(emit(Old, Before, true, true));
+  std::string Saved, Ignore;
+  auto Prior = State(*A);
+  EXPECT_FALSE(ohm::splitDataStatic(*A, {}, {}, Saved, Out));
+  ASSERT_FALSE(Saved.empty());
+  EXPECT_EQ(Prior, State(*A));
+
+  auto Try = [&](Module &M, StringRef Object, bool Hit) {
+    auto Original = State(M);
+    Out.clear();
+    EXPECT_EQ(ohm::splitDataStatic(M, Object, Saved, Ignore, Out), Hit);
+    EXPECT_EQ(Original, State(M));
+    EXPECT_TRUE(Ignore.empty());
+  };
+  Try(*B, bytes(Before), true);
+  Try(*B, bytes(Before).drop_back(), false);
+  B->getFunction("_Rtwo")->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+  Try(*B, bytes(Before), false);
+  B->getFunction("_Rtwo")->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+  B->getNamedGlobal(OldStatic)->reverseUseList();
+  Try(*B, bytes(Before), false);
+  B->getNamedGlobal(OldStatic)->reverseUseList();
+  Try(*B, bytes(Before), true);
+  auto Extra = New;
+  Extra.insert(Extra.find("ret void", Extra.find("@_Rtwo")),
+               ("call void @_Rtake(ptr readonly @" + OldStatic + ")\n").str());
+  auto More = read(C, Extra);
+  ASSERT_TRUE(More);
+  Try(*More, bytes(Before), false);
+  for (const auto &IR :
+       {New + ("@ptr = constant ptr @" + NewStatic + "\n").str(),
+        New +
+            ("@\"\\01" + NewStatic + "\" = external hidden global i8\n").str(),
+        New + ("@x = global i32 1, section \"" + NewStatic + "\"\n").str(),
+        New + "module asm \".globl _Rother\"\n"}) {
+    auto Unsafe = read(C, IR);
+    ASSERT_TRUE(Unsafe);
+    Try(*Unsafe, bytes(Before), false);
+  }
+}
+
+TEST(OhmTraitImports, SplitRejectsUnownedELFReferencesAndCollisions) {
+  const auto Old = splitIR(false);
+  LLVMContext C;
+  auto A = read(C, Old), B = read(C, splitIR(true));
+  ASSERT_TRUE(A && B);
+  Bytes Before, Out, Flat;
+  ASSERT_TRUE(emit(Old, Before, true, true));
+  ASSERT_TRUE(emit(Old, Flat));
+  std::string Saved, Ignore;
+  ASSERT_FALSE(ohm::splitDataStatic(*A, {}, {}, Saved, Out));
+  ASSERT_FALSE(Saved.empty());
+  auto Reject = [&](StringRef Object) {
+    Out.clear();
+    EXPECT_FALSE(ohm::splitDataStatic(*B, Object, Saved, Ignore, Out));
+  };
+  Reject(bytes(Flat));
+  auto Collision = Before;
+  auto I = bytes(Collision).find("_RNvNtCs1_5types5rules4TAIL");
+  ASSERT_NE(I, StringRef::npos);
+  memcpy(Collision.data() + I, NewStatic.data(), NewStatic.size() + 1);
+  Reject(bytes(Collision));
+
+  // Preserve the number of references but swap the owners of two LEAs.
+  using Header = object::ELF64LE::Ehdr;
+  using Section = object::ELF64LE::Shdr;
+  using Relocation = object::ELF64LE::Rela;
+  Header H;
+  memcpy(&H, Before.data(), sizeof(H));
+  SmallVector<Section> Sections(H.e_shnum);
+  memcpy(Sections.data(), Before.data() + H.e_shoff,
+         H.e_shnum * sizeof(Section));
+  auto *Table = Before.data() + Sections[H.e_shstrndx].sh_offset;
+  size_t X = 0, Y = 0;
+  for (const Section &S : Sections) {
+    if (S.sh_type != ELF::SHT_RELA)
+      continue;
+    StringRef Owner(Table + Sections[S.sh_info].sh_name);
+    if (Owner == ".text._Rone")
+      X = S.sh_offset;
+    else if (Owner == ".text._Rfour")
+      Y = S.sh_offset;
+  }
+  ASSERT_NE(X, 0u);
+  ASSERT_NE(Y, 0u);
+  std::swap_ranges(Before.begin() + X, Before.begin() + X + sizeof(Relocation),
+                   Before.begin() + Y);
+  Reject(bytes(Before));
+}
+
 TEST(OhmTraitImports, RebindsDirectStaticArgumentsAndPreservesLocations) {
   auto Old = withStatic(OldStatic, 40);
   auto New = withStatic(NewStatic, 36);
