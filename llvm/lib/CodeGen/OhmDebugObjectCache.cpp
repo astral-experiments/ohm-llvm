@@ -1168,8 +1168,8 @@ bool llvm::ohm::runDebugObjectCache(Module &M, CodeGenTargetMachineImpl &TM,
     }
   }
 
-  // This precedes all cache filesystem activity, including toolchain identity
-  // reads and the creation of source or object directories.
+  // Before the ordinary cache performs any filesystem activity, including
+  // toolchain identity reads, reject ineligible inputs.
   if (!Out.str().empty() ||
       !isLargeDebugObjectInput(M, !M.getNamedMetadata("llvm.dbg.cu")))
     return Emit();
