@@ -18,6 +18,12 @@ class CallBase;
 struct MachineAlias;
 class Module;
 namespace ohm {
+/// Save a machine-only witness for a repeated hidden static, or reconstruct
+/// its object when one isolated call uses a new declaration instead. Use only
+/// after optimization under the ordinary line-object diagnostic observation.
+bool splitDataStatic(Module &M, StringRef PriorObject, StringRef Manifest,
+                     std::string &Saved, SmallVectorImpl<char> &Output);
+
 LLVM_ABI bool rebindMachineAliases(StringRef Object, unsigned OldCount,
                                    ArrayRef<MachineAlias> Aliases,
                                    SmallVectorImpl<char> &Output);

@@ -670,6 +670,7 @@ std::string machineTarget(const Module &M, const TargetMachine &TM) {
          M.getDataLayoutStr();
 }
 struct TraitOrigin {
+  std::string SplitKey, SplitManifest;
   const TargetMachine *TM;
   SmallVector<char, 0> Manifest;
   std::string Key;
@@ -1131,6 +1132,42 @@ bool llvm::ohm::runDebugObjectCache(Module &M, CodeGenTargetMachineImpl &TM,
       Trait->Object = Out.str().str();
   });
 
+  // Leave the early proof and the ordinary line cache independent. Under
+  // the existing diagnostic observation, record a machine-only witness for
+  // the first repeated-static donor and check it after optimization.
+  if (Trait && !Pending->Diagnostics.hasDiagnostics() &&
+      !TM.Options.EnableFastISel && !TM.Options.EnableGlobalISel &&
+      isLargeDebugObjectInput(M)) {
+    auto &Context = invocation(/*ForLineObjects=*/true);
+    bool Barrier = false;
+    if (!Context.Root.empty() && Context.imagesUnchanged() &&
+        !Context.TestHarness && ordinaryModule(M, false, &Barrier)) {
+      BLAKE3 H;
+      frame(H, "ohm-machine-static-split-3");
+      frame(H, Context.Namespace);
+      frame(H, machineTarget(M, TM));
+      frame(H, M.getModuleIdentifier());
+      auto Key = toHex(H.final(), true);
+      auto Saved =
+          readPrivate(joinPath(Context.Entries, "llvmcache-" + Key), MaxOrigin);
+      StringRef Before, Proof;
+      if (Saved)
+        splitTraitRecord(
+            exactObjectPayload(Saved->getBuffer(), Key, "OHMSPL01"), Before,
+            Proof);
+      SmallVector<char, 0> Result;
+      if (ohm::splitDataStatic(M, Before, Proof, Trait->SplitManifest,
+                               Result) &&
+          !Pending->Diagnostics.hasDiagnostics() && Context.imagesUnchanged()) {
+        Out << StringRef(Result.data(), Result.size());
+        event(M.getModuleIdentifier(), "machine-static-split");
+        return false;
+      }
+      if (!Trait->SplitManifest.empty())
+        Trait->SplitKey = Key;
+    }
+  }
+
   // This precedes all cache filesystem activity, including toolchain identity
   // reads and the creation of source or object directories.
   if (!Out.str().empty() ||
@@ -1487,6 +1524,18 @@ extern "C" void ohm_early_object_end_v1(void *Ticket, int Completed) {
     auto &R = *Entry.Trait;
     if (R.Object.empty())
       return;
+    if (!R.SplitKey.empty() && R.SplitManifest.size() + sizeof(uint64_t) <=
+                                   MaxOrigin - R.Object.size()) {
+      size_t Body = R.Object.size();
+      R.Object.append(R.SplitManifest);
+      char N[8];
+      support::endian::write64le(N, R.SplitManifest.size());
+      R.Object.append(N, sizeof(N));
+      if (saveCheckedObject(joinPath(I.Entries, "llvmcache-" + R.SplitKey),
+                            R.SplitKey, R.Object, "OHMSPL01"))
+        event(Entry.Input->getModuleIdentifier(), "machine-static-donor");
+      R.Object.resize(Body);
+    }
     R.Object.append(R.Manifest.data(), R.Manifest.size());
     char Size[8];
     support::endian::write64le(Size, R.Manifest.size());

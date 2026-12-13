@@ -8,6 +8,7 @@
 
 #include "OhmTraitImports.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -871,12 +872,15 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
 // The integrated assembler emits the symbol and section names into a
 // single suffix-compressed string table immediately before the section
 // headers. Rebuild it with the same builder, preserving section and symbol
-// indices: relocations and all index-based metadata keep their targets.
+// indices for simple renames. Splitting an import must instead insert
+// one symbol and repair all references to shifted indices.
 static bool renameObjectImports(StringRef Object,
                                 const StringMap<StringRef> &Renames,
                                 SmallVectorImpl<char> &Output,
                                 ArrayRef<CallerChange> Callers = {},
-                                std::pair<StringRef, StringRef> Display = {}) {
+                                std::pair<StringRef, StringRef> Display = {},
+                                StringRef SplitSite = {},
+                                ArrayRef<StringRef> ExpectedSites = {}) {
   using Header = object::ELF64LE::Ehdr;
   using Section = object::ELF64LE::Shdr;
   using Symbol = object::ELF64LE::Sym;
@@ -971,6 +975,17 @@ static bool renameObjectImports(StringRef Object,
   for (const auto &C : Callers)
     if (!C.Getter.empty())
       GetterSections.try_emplace(C.Getter, 0);
+  unsigned SplitIndex = 0, SplitSection = 0;
+  SmallDenseSet<unsigned, 8> ExpectedSections;
+  SmallDenseSet<StringRef, 8> SeenSites;
+  SmallDenseSet<unsigned, 8> MultipleOwners, FunctionSections;
+  if (!SplitSite.empty()) {
+    if (Renames.size() != 1 || ExpectedSites.size() < 2 ||
+        ExpectedSites.size() > 8 || !Callers.empty() ||
+        !Display.first.empty() || H.e_shnum >= ELF::SHN_LORESERVE ||
+        SymSec != &Sections.back() || Symbols.size() > (1u << 18))
+      return false;
+  }
   for (auto &S : Symbols) {
     if (S.st_name >= Table.size())
       return false;
@@ -981,6 +996,29 @@ static bool renameObjectImports(StringRef Object,
           !S.st_shndx || S.st_shndx >= Sections.size())
         return false;
       It->second = S.st_shndx;
+    }
+    if (!SplitSite.empty() && S.st_shndx == ELF::SHN_XINDEX)
+      return false;
+    if (!SplitSite.empty() && S.getType() == ELF::STT_FUNC &&
+        !FunctionSections.insert(S.st_shndx).second)
+      MultipleOwners.insert(S.st_shndx);
+    if (!SplitSite.empty() && is_contained(ExpectedSites, Name)) {
+      if (!SeenSites.insert(Name).second ||
+          !ExpectedSections.insert(S.st_shndx).second ||
+          S.getType() != ELF::STT_FUNC || S.st_value ||
+          S.getBinding() != ELF::STB_LOCAL || !S.st_shndx ||
+          S.st_shndx >= Sections.size())
+        return false;
+      if (Name == SplitSite) {
+        if (SplitSection)
+          return false;
+        SplitSection = S.st_shndx;
+      }
+      auto &Code = Sections[S.st_shndx];
+      if (!S.st_size || S.st_size != Code.sh_size ||
+          Code.sh_flags != (ELF::SHF_ALLOC | ELF::SHF_EXECINSTR) ||
+          StringRef(Table.data() + Code.sh_name) != (".text." + Name).str())
+        return false;
     }
     // Keep any use of ELF version syntax for either name out of replay.
     StringRef Base = Name.split('@').first;
@@ -998,13 +1036,26 @@ static bool renameObjectImports(StringRef Object,
           return false;
         DataImports.insert(Names.size());
       }
-      Name = It->second;
+      if (SplitSite.empty()) {
+        Name = It->second;
+      } else {
+        if (!DataImports.contains(Names.size()))
+          return false;
+        SplitIndex = Names.size();
+        Builder.add(It->second);
+      }
       Changed.insert(Names.size());
     }
     Names.push_back(Name);
     if (!Name.empty())
       Builder.add(Name);
   }
+  if (!SplitSite.empty() && (!SplitIndex || !SplitSection ||
+                             ExpectedSections.size() != ExpectedSites.size() ||
+                             any_of(ExpectedSections, [&](unsigned I) {
+                               return MultipleOwners.contains(I);
+                             })))
+    return false;
   if (Seen.size() != Renames.size())
     return false;
   // A private rustc caller record occupies one 24-byte relocation-bearing
@@ -1164,7 +1215,9 @@ static bool renameObjectImports(StringRef Object,
   // Every surviving reference must be an ordinary code relocation. In
   // particular refuse imports that occur as addresses in data or DWARF.
   SmallDenseSet<size_t> Referenced;
-  SmallDenseSet<uint32_t> CodeTargets;
+  SmallDenseSet<uint32_t> CodeTargets, SplitTargets;
+  uint32_t Highest = 0, Insert = 0;
+  uint64_t Redirect = 0;
   for (const Section &Rel : Sections) {
     // A COMDAT signature can share the imported function's symbol index.
     // Rebinding it would also change how the linker selects the group.
@@ -1214,6 +1267,23 @@ static bool renameObjectImports(StringRef Object,
         if ((Off && R.r_offset <= Previous) || R.r_offset < Occupied)
           return false;
         Previous = R.r_offset;
+      }
+      if (SplitIndex && CheckData) {
+        // Each isolated IR user owns an entire distinct function section.
+        // Require one address LEA in each, leaving no instruction or data
+        // reference whose target would have to be inferred from a count.
+        if (Id == SplitIndex) {
+          if (!ExpectedSections.contains(Rel.sh_info) ||
+              !SplitTargets.insert(Rel.sh_info).second)
+            return false;
+          if (Rel.sh_info == SplitSection) {
+            if (Id > Highest || Highest + 1 >= Symbols.size())
+              return false;
+            Insert = Highest + 1;
+            Redirect = Rel.sh_offset + Off;
+          }
+        }
+        Highest = std::max(Highest, Id);
       }
       if (!Changed.contains(Id))
         continue;
@@ -1279,6 +1349,52 @@ static bool renameObjectImports(StringRef Object,
   }
   if ((DebugIndex && !FoundName) || Referenced.size() != Changed.size())
     return false;
+  if (SplitIndex) {
+    if (!Redirect || SplitTargets.size() != ExpectedSites.size() ||
+        Insert < SymSec->sh_info || Insert >= Symbols.size())
+      return false;
+    // The assembler creates this new undefined symbol at first reference,
+    // immediately after the preceding external seen in code order.
+    if (Symbols[Insert].st_shndx != ELF::SHN_UNDEF)
+      return false;
+    // In this layout, the .symtab precedes the ordered relocation sections.
+    // Append one symbol slot before the next global. Index-bearing sections
+    // can only be RELA or a group with a signature index.
+    SmallVector<std::pair<size_t, size_t>, 0> Ranges;
+    for (auto &S : Sections) {
+      if (S.sh_type != ELF::SHT_NULL && S.sh_type != ELF::SHT_PROGBITS &&
+          S.sh_type != ELF::SHT_NOBITS && S.sh_type != ELF::SHT_RELA &&
+          S.sh_type != ELF::SHT_GROUP && S.sh_type != ELF::SHT_SYMTAB &&
+          S.sh_type != ELF::SHT_STRTAB && S.sh_type != ELF::SHT_X86_64_UNWIND)
+        return false;
+      if (S.sh_link &&
+          (S.sh_link != size_t(SymSec - Sections.data()) ||
+           (S.sh_type != ELF::SHT_RELA && S.sh_type != ELF::SHT_GROUP)) &&
+          &S != SymSec)
+        return false;
+      if (S.sh_type == ELF::SHT_GROUP &&
+          (S.sh_link != size_t(SymSec - Sections.data()) ||
+           S.sh_info >= Symbols.size()))
+        return false;
+      if (S.sh_type != ELF::SHT_NOBITS && S.sh_size)
+        Ranges.emplace_back(S.sh_offset, S.sh_offset + S.sh_size);
+    }
+    llvm::sort(Ranges);
+    size_t End = sizeof(Header);
+    for (auto [Begin, Next] : Ranges) {
+      if (Begin < End)
+        return false;
+      End = Next;
+    }
+    uint64_t Tail = SymSec->sh_offset + SymSec->sh_size;
+    for (const auto &S : Sections)
+      if (S.sh_offset >= Tail &&
+          (S.sh_addralign > 8 || (&S != &StrSec && S.sh_type != ELF::SHT_RELA)))
+        return false;
+    Symbol NewSymbol = Symbols[SplitIndex];
+    Symbols.insert(Symbols.begin() + Insert, NewSymbol);
+    Names.insert(Names.begin() + Insert, Renames.begin()->second);
+  }
   Builder.finalize();
   if (Builder.getSize() > (128u << 20))
     return false;
@@ -1288,9 +1404,33 @@ static bool renameObjectImports(StringRef Object,
   for (auto [S, Name] : zip_equal(Symbols, Names))
     if (S.st_name)
       S.st_name = Builder.getOffset(Name);
+  Output.assign(Object.begin(), Object.begin() + StrSec.sh_offset);
+  if (SplitIndex) {
+    uint64_t Tail = SymSec->sh_offset + SymSec->sh_size;
+    for (auto &S : Sections) {
+      if (S.sh_type == ELF::SHT_GROUP && S.sh_info >= Insert)
+        S.sh_info = S.sh_info + 1;
+      if (S.sh_type == ELF::SHT_RELA) {
+        for (size_t Off = 0; Off < S.sh_size; Off += sizeof(Relocation)) {
+          uint64_t Pos = S.sh_offset + Off;
+          Relocation R;
+          memcpy(&R, Object.data() + Pos, sizeof(R));
+          uint32_t Id = R.getSymbol(false);
+          if (Pos == Redirect || Id >= Insert) {
+            R.setSymbolAndType(Pos == Redirect ? Insert : Id + 1,
+                               R.getType(false), false);
+            memcpy(Output.data() + Pos, &R, sizeof(R));
+          }
+        }
+      }
+      if (S.sh_offset >= Tail)
+        S.sh_offset += sizeof(Symbol);
+    }
+    Output.insert(Output.begin() + Tail, sizeof(Symbol), 0);
+    SymSec->sh_size += sizeof(Symbol);
+  }
   StrSec.sh_size = Builder.getSize();
   H.e_shoff = alignTo(StrSec.sh_offset + StrSec.sh_size, 8);
-  Output.assign(Object.begin(), Object.begin() + StrSec.sh_offset);
   if (DebugIndex)
     memcpy(Output.data() + NameOffset, Display.second.data(),
            Display.second.size());
@@ -1477,4 +1617,199 @@ bool ohm::rebindMachineImports(StringRef Object, StringRef Old,
   }
   return Old.empty() && Current.empty() && !Renames.empty() &&
          renameObjectImports(Object, Renames, Output);
+}
+
+// A repeated hidden static may be split into two declarations after a lint
+// edit. This proof is only for machine emission. In particular the optimizer
+// must run with both real identities and all their normal alias information.
+static bool isolatedUses(GlobalVariable &G, SmallVectorImpl<StringRef> &Names) {
+  if (staticImportPath(G.getName()).empty() || !directDataImport(G) ||
+      G.isExternallyInitialized() || G.isConstant() || G.hasNUsesOrMore(9) ||
+      G.getName().size() > 4096 || G.getAttributes().hasAttributes() ||
+      G.hasSanitizerMetadata() || G.hasPartition() || G.getCodeModel() ||
+      !G.isDSOLocal() ||
+      G.getDLLStorageClass() != GlobalValue::DefaultStorageClass)
+    return false;
+  for (auto &U : G.uses()) {
+    auto *CB = cast<CallBase>(U.getUser());
+    auto *Callee = CB->getCalledFunction();
+    if (!CB->getParent() || !CB->getFunction() ||
+        CB->getFunction()->getParent() != G.getParent() ||
+        !Callee->isDeclaration() || !Callee->getName().starts_with("_R") ||
+        Callee->getParent() != G.getParent() || !CB->getType()->isVoidTy())
+      return false;
+    auto Arg = CB->getArgOperandNo(&U);
+    if (CB->paramHasAttr(Arg, Attribute::ByVal) ||
+        CB->paramHasAttr(Arg, Attribute::InAlloca) ||
+        CB->paramHasAttr(Arg, Attribute::StructRet) ||
+        CB->paramHasAttr(Arg, Attribute::Preallocated))
+      return false;
+    auto &F = *CB->getFunction();
+    if (!F.getName().starts_with("_R") || F.hasComdat() || F.hasSection() ||
+        F.getName().size() > 4096 || !F.hasInternalLinkage() ||
+        F.hasAddressTaken() || F.hasPrefixData() || F.hasPrologueData() ||
+        F.hasFnAttribute(Attribute::Naked) ||
+        !all_of(F.getName(), [](char C) { return isAlnum(C) || C == '_'; }) ||
+        is_contained(Names, F.getName()))
+      return false;
+    Names.push_back(F.getName());
+  }
+  return !Names.empty();
+}
+
+bool ohm::splitDataStatic(Module &M, StringRef PriorObject, StringRef Manifest,
+                          std::string &Saved, SmallVectorImpl<char> &Output) {
+  const auto &T = M.getTargetTriple();
+  if (T.getArch() != Triple::x86_64 || !T.isOSLinux() ||
+      !T.isOSBinFormatELF() || M.getDataLayout().getPointerSize() != 8 ||
+      M.getDwarfVersion() != 4 || !M.getModuleInlineAsm().empty() ||
+      !M.ifunc_empty() || M.getCodeViewFlag())
+    return false;
+  // No IR or assembler name can use an escape, version syntax or a custom
+  // ELF section to refer to an additional symbol outside its use list.
+  if (!M.getComdatSymbolTable().empty() || M.getDataLayout().getGlobalPrefix())
+    return false;
+  for (const auto &V : M.global_values())
+    if (V.hasSection() || V.getName().starts_with(".") ||
+        V.getName().starts_with("\1") || V.getName().contains('@') ||
+        (isa<GlobalVariable>(V) &&
+         cast<GlobalVariable>(V).hasImplicitSection()))
+      return false;
+  // Keep a short inventory of data declarations and use counts. This is
+  // only a prefilter. The authoritative key covers every module operand.
+  SmallVector<std::pair<GlobalVariable *, unsigned>> Statics;
+  bool Repeated = false;
+  for (auto &G : M.globals()) {
+    SmallVector<StringRef, 8> Sites;
+    if (isolatedUses(G, Sites)) {
+      if (Statics.size() == 4096)
+        return false;
+      Repeated |= Sites.size() >= 2;
+      Statics.emplace_back(&G, Sites.size());
+    }
+  }
+  if (Statics.size() < 2 || (PriorObject.empty() && !Repeated))
+    return false;
+  // The only inline asm allowed by the enclosing cache is a fixed
+  // register barrier. Check the condition here as well before projecting
+  // !srcloc or relying on the closed symbol inventory.
+  for (const Function &F : M)
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB)
+        if (auto *C = dyn_cast<CallBase>(&I);
+            C && C->isInlineAsm() && !isRegisterBarrier(*C))
+          return false;
+  auto Certificate = [&](std::string &Cert) {
+    raw_string_ostream Out(Cert);
+    return writeSplitMachineCertificate(M, Out);
+  };
+  if (PriorObject.empty()) {
+    std::string Cert;
+    if (!Certificate(Cert) || Cert.size() > (32u << 20))
+      return false;
+    raw_string_ostream OS(Saved);
+    for (auto [G, Count] : Statics) {
+      OS << G->getName() << '\0' << char(Count);
+      for (auto *U : G->users())
+        OS << cast<CallBase>(U)->getFunction()->getName() << '\0';
+    }
+    OS << '\0' << Cert;
+    return false;
+  }
+  SmallVector<StringRef, 8> DonorOrder;
+  GlobalVariable *Earlier = nullptr, *Added = nullptr;
+  for (auto [G, Count] : Statics) {
+    auto [Name, Tail] = Manifest.split('\0');
+    if (Name != G->getName()) {
+      if (Added || Count != 1)
+        return false;
+      Added = G;
+      continue;
+    }
+    if (Tail.empty())
+      return false;
+    if (Count != unsigned(Tail.front())) {
+      if (Earlier || Count + 1 != unsigned(Tail.front()))
+        return false;
+      Earlier = G;
+    }
+    Manifest = Tail.drop_front();
+    if (unsigned(Tail.front()) > 8)
+      return false;
+    for (unsigned I = 0, N = unsigned(Tail.front()); I < N; ++I) {
+      auto [Name, Next] = Manifest.split('\0');
+      if (Name.empty() || Next.empty())
+        return false;
+      if (G == Earlier)
+        DonorOrder.push_back(Name);
+      Manifest = Next;
+    }
+  }
+  if (!Earlier || !Added || !Manifest.consume_front(StringRef("\0", 1)) ||
+      Earlier->getValueType() != Added->getValueType() ||
+      Earlier->getAlign() != Added->getAlign() ||
+      Earlier->getUnnamedAddr() != Added->getUnnamedAddr() ||
+      staticImportPath(Earlier->getName()) !=
+          staticImportPath(Added->getName()))
+    return false;
+  auto &One = *Added->use_begin();
+  auto *Caller = cast<CallBase>(One.getUser())->getFunction();
+  if (any_of(Earlier->users(), [&](User *U) {
+        return cast<CallBase>(U)->getFunction() == Caller;
+      }))
+    return false;
+  // The donor use list can place the projected call anywhere. Its
+  // remaining users must retain exact relative order before projection.
+  SmallVector<StringRef, 8> CurrentOrder;
+  if (!isolatedUses(*Earlier, CurrentOrder) ||
+      CurrentOrder.size() + 1 != DonorOrder.size())
+    return false;
+  unsigned Pos = llvm::find(DonorOrder, Caller->getName()) - DonorOrder.begin();
+  if (Pos == DonorOrder.size())
+    return false;
+  CurrentOrder.insert(CurrentOrder.begin() + Pos, Caller->getName());
+  if (CurrentOrder != DonorOrder)
+    return false;
+  std::string Current;
+  {
+    // Pin only the newly introduced operand to its old slot. The relative
+    // order of all remaining uses is already identical. Restore both the
+    // operand and declaration position even when serialization declines.
+    auto Next = std::next(Added->getIterator());
+    One.set(Earlier);
+    Added->removeFromParent();
+    auto Restore = scope_exit([&] {
+      M.insertGlobalVariable(Next, Added);
+      One.set(Added);
+    });
+    auto Position = [&](const Use &U) {
+      auto &F = *cast<CallBase>(U.getUser())->getFunction();
+      return llvm::find(DonorOrder, F.getName());
+    };
+    Earlier->sortUseList(
+        [&](const Use &U, const Use &V) { return Position(U) < Position(V); });
+    if (!Certificate(Current))
+      return false;
+  }
+  SourceMap Map;
+  SmallVector<CallerChange> Changes;
+  std::optional<CallContinuation> Transfer;
+  if (!compareLines(Manifest, Current, Map, Changes, Transfer) ||
+      !Changes.empty() || Transfer)
+    return false;
+  StringMap<StringRef> Renames;
+  Renames.try_emplace(Earlier->getName(), Added->getName());
+  auto Write = [&](StringRef Object) {
+    return renameObjectImports(Object, Renames, Output, {}, {},
+                               Caller->getName(), DonorOrder);
+  };
+  if (Map.empty())
+    return Write(PriorObject);
+  auto Rebased = rebaseDwarf4WithContinuation(
+      MemoryBufferRef(PriorObject, "static donor"), Map, nullptr);
+  if (!Rebased) {
+    consumeError(Rebased.takeError());
+    return false;
+  }
+  return Write(StringRef(Rebased->Bytes.data(), Rebased->Bytes.size()));
 }

@@ -72,7 +72,13 @@ LLVM_ABI bool writeProjectedDwarfHelperCertificate(
     function_ref<StringRef(const GlobalObject &)> GetName, bool OmitAsmLocations,
     const Function *Helper);
 
+/// Bind optimized machine input, including use order, while allowing
+/// separately verified DWARF line changes. The caller must restrict inline
+/// assembly to register barriers before projecting diagnostic locations.
+LLVM_ABI bool writeSplitMachineCertificate(const Module &M, raw_ostream &Out);
+
 class BitcodeWriter {
+  friend bool writeSplitMachineCertificate(const Module &, raw_ostream &);
   friend bool writeProjectedMachineInput(
       const Module &, SmallVectorImpl<char> &,
       function_ref<StringRef(const Function &)>);

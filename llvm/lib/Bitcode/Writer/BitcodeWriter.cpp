@@ -6059,6 +6059,41 @@ bool llvm::writeProjectedDwarfHelperCertificate(
   return Certificate.write(Bytes, M.getModuleIdentifier(), Out);
 }
 
+bool llvm::writeSplitMachineCertificate(const Module &M, raw_ostream &Out) {
+  if (!M.isMaterialized() || !M.getTargetTriple().isOSBinFormatELF() ||
+      !preserveUseListOrder(true))
+    return false;
+  DwarfLineCertificate Certificate;
+  if (!Certificate.prepare(M))
+    return false;
+  Certificate.omitAsmLocations(M.getContext());
+  SmallString<0> Bytes;
+  MachineUseState Uses;
+  Uses.OptimizerInput = false;
+  {
+    raw_svector_ostream Buffer(Bytes);
+    BitcodeWriter Writer(Buffer);
+    Writer.Mods.push_back(const_cast<Module *>(&M));
+    ModuleBitcodeWriter MW(M, Writer.StrtabBuilder, *Writer.Stream, true,
+                           nullptr, false, nullptr, nullptr, &Uses,
+                           &Certificate);
+    MW.write();
+    Writer.writeSymtab();
+    Writer.writeStrtab();
+    if (!Uses.Complete)
+      return false;
+    if (!Uses.Leaves.empty() || !Uses.MetadataUses.empty()) {
+      Writer.Stream->EnterSubblock(0x4f484d, 3);
+      if (!Uses.Leaves.empty())
+        Writer.Stream->EmitRecord(1, Uses.Leaves);
+      for (const auto &Order : Uses.MetadataUses)
+        Writer.Stream->EmitRecord(2, Order);
+      Writer.Stream->ExitBlock();
+    }
+  }
+  return Certificate.write(Bytes, M.getModuleIdentifier(), Out);
+}
+
 void BitcodeWriter::writeIndex(
     const ModuleSummaryIndex *Index,
     const ModuleToSummariesForIndexTy *ModuleToSummariesForIndex,
