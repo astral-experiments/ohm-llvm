@@ -15,8 +15,12 @@
 
 namespace llvm {
 class CallBase;
+struct MachineAlias;
 class Module;
 namespace ohm {
+LLVM_ABI bool rebindMachineAliases(StringRef Object, unsigned OldCount,
+                                   ArrayRef<MachineAlias> Aliases,
+                                   SmallVectorImpl<char> &Output);
 /// Recognize the x86-64 optimization barrier with one integer register input.
 bool isRegisterBarrier(const CallBase &CB);
 

@@ -100,12 +100,12 @@ static void orderValue(const Value *V, OrderMap &OM) {
 }
 
 static OrderMap orderModule(const Module &M, ValueEnumerationHints Hints,
-                            bool NeedAbsoluteIDs) {
+                            MachineUseState *Uses) {
   // This needs to match the order used by ValueEnumerator::ValueEnumerator()
   // and ValueEnumerator::incorporateFunction().
   OrderMap OM;
   OM.IDs.reserve(Hints.InstructionCount);
-  OM.NeedAbsoluteIDs = NeedAbsoluteIDs;
+  OM.NeedAbsoluteIDs = Uses != nullptr;
 
   // Initializers of GlobalValues are processed in
   // BitcodeReader::ResolveGlobalAndAliasInits().  Match the order there rather
@@ -118,7 +118,8 @@ static OrderMap orderModule(const Module &M, ValueEnumerationHints Hints,
   for (const GlobalVariable &G : reverse(M.globals()))
     orderValue(&G, OM);
   for (const GlobalAlias &A : reverse(M.aliases()))
-    orderValue(&A, OM);
+    if (!Uses || !Uses->omits(&A))
+      orderValue(&A, OM);
   for (const GlobalIFunc &I : reverse(M.ifuncs()))
     orderValue(&I, OM);
   for (const Function &F : reverse(M))
@@ -419,7 +420,7 @@ static bool hasCompleteMachineUses(const Module &M, const OrderMap &OM,
     }
     bool HasLeaf = false;
     for (const User *U : V->users()) {
-      if (!OM.lookup(U).first) {
+      if (!OM.lookup(U).first && !State.omits(U)) {
         if (!Order.first || !isa<ConstantArray, ConstantStruct>(U))
           return false;
         HasLeaf = true;
@@ -515,7 +516,7 @@ static bool hasCompleteMachineUses(const Module &M, const OrderMap &OM,
 static UseListOrderStack predictUseListOrder(const Module &M,
                                              MachineUseState *Uses,
                                              ValueEnumerationHints Hints) {
-  OrderMap OM = orderModule(M, Hints, Uses != nullptr);
+  OrderMap OM = orderModule(M, Hints, Uses);
 
   // Use-list orders need to be serialized after all the users have been added
   // to a value, or else the shuffles will be incomplete.  Store them per
@@ -570,14 +571,16 @@ static UseListOrderStack predictUseListOrder(const Module &M,
   for (const Function &F : M)
     predictValueUseListOrder(&F, nullptr, OM, Stack);
   for (const GlobalAlias &A : M.aliases())
-    predictValueUseListOrder(&A, nullptr, OM, Stack);
+    if (!Uses || !Uses->omits(&A))
+      predictValueUseListOrder(&A, nullptr, OM, Stack);
   for (const GlobalIFunc &I : M.ifuncs())
     predictValueUseListOrder(&I, nullptr, OM, Stack);
   for (const GlobalVariable &G : M.globals())
     if (G.hasInitializer())
       predictValueUseListOrder(G.getInitializer(), nullptr, OM, Stack);
   for (const GlobalAlias &A : M.aliases())
-    predictValueUseListOrder(A.getAliasee(), nullptr, OM, Stack);
+    if (!Uses || !Uses->omits(&A))
+      predictValueUseListOrder(A.getAliasee(), nullptr, OM, Stack);
   for (const GlobalIFunc &I : M.ifuncs())
     predictValueUseListOrder(I.getResolver(), nullptr, OM, Stack);
   for (const Function &F : M) {
@@ -618,6 +621,7 @@ ValueEnumerator::ValueEnumerator(const Module &M,
                                  MachineUseState *Uses,
                                  ValueEnumerationHints Hints)
     : OmittedAsmLocation(Hints.OmittedAsmLocation),
+      OmittedAliases(Uses ? Uses->Omit : nullptr),
       ShouldPreserveUseListOrder(ShouldPreserveUseListOrder) {
   if (ShouldPreserveUseListOrder && !Hints.HasClosedUseOrder)
     UseListOrders = predictUseListOrder(M, Uses, Hints);
@@ -639,6 +643,8 @@ ValueEnumerator::ValueEnumerator(const Module &M,
 
   // Enumerate the aliases.
   for (const GlobalAlias &GA : M.aliases()) {
+    if (Uses && Uses->omits(&GA))
+      continue;
     EnumerateValue(&GA);
     EnumerateType(GA.getValueType());
   }
@@ -662,7 +668,8 @@ ValueEnumerator::ValueEnumerator(const Module &M,
 
   // Enumerate the aliasees.
   for (const GlobalAlias &GA : M.aliases())
-    EnumerateValue(GA.getAliasee());
+    if (!Uses || !Uses->omits(&GA))
+      EnumerateValue(GA.getAliasee());
 
   // Enumerate the ifunc resolvers.
   for (const GlobalIFunc &GIF : M.ifuncs())
@@ -919,7 +926,8 @@ void ValueEnumerator::OptimizeConstants(unsigned CstStart, unsigned CstEnd) {
 /// table into the values table.
 void ValueEnumerator::EnumerateValueSymbolTable(const ValueSymbolTable &VST) {
   for (const auto &VI : VST)
-    EnumerateValue(VI.getValue());
+    if (!omitsAlias(VI.getValue()))
+      EnumerateValue(VI.getValue());
 }
 
 /// Insert all of the values referenced by named metadata in the specified

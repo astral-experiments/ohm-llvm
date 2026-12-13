@@ -47,6 +47,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/RustSymbolChecks.h"
 #include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/GlobalObject.h"
 #include "llvm/IR/GlobalValue.h"
@@ -1810,6 +1811,9 @@ void ModuleBitcodeWriter::writeModuleInfo() {
 
   // Emit the alias information.
   for (const GlobalAlias &A : M.aliases()) {
+    // Only the checked machine projection may omit an unused alias.
+    if (VE.omitsAlias(&A))
+      continue;
     // ALIAS: [strtab offset, strtab size, alias type, aliasee val#, linkage,
     //         visibility, dllstorageclass, threadlocal, unnamed_addr,
     //         DSO_Local]
@@ -5105,6 +5109,8 @@ void ModuleBitcodeWriterBase::writeGUIDList(
 
   std::vector<GlobalValue::GUID> GUIDs(Max, 0);
   for (const GlobalValue &GV : M.global_values()) {
+    if (isa<GlobalAlias>(GV) && VE.omitsAlias(&GV))
+      continue;
     auto MaybeGUID = GV.getGUIDIfAssigned();
     if (!MaybeGUID)
       continue;
@@ -5873,9 +5879,59 @@ bool llvm::writeProjectedMachineInput(
   return BitcodeWriter::writeObjectInput(M, Buffer, nullptr, true, Name);
 }
 
+bool llvm::writeMachineAliasInput(const Module &M, SmallVectorImpl<char> &Bytes,
+                                  SmallVectorImpl<MachineAlias> &Aliases) {
+  if (!Bytes.empty() || !Aliases.empty())
+    return false;
+  return BitcodeWriter::writeObjectInput(M, Bytes, nullptr, true, {}, &Aliases);
+}
+
+static bool collectMachineAliases(const Module &M,
+                                  SmallVectorImpl<MachineAlias> &Aliases,
+                                  DenseSet<const Value *> &Omit) {
+  if (!M.ifunc_empty() || M.alias_size() < 3 || M.alias_size() > 16384 ||
+      !canIntroduceRustSymbols(M))
+    return false;
+  auto Ordinary = [](const GlobalValue &V) {
+    return V.hasExternalLinkage() && V.hasDefaultVisibility() &&
+           V.getDLLStorageClass() == GlobalValue::DefaultStorageClass &&
+           !V.isDSOLocal() && !V.getAddressSpace() && !V.hasPartition() &&
+           !V.isThreadLocal() && V.hasGlobalUnnamedAddr() &&
+           V.getName().starts_with("_R") && V.getName().size() <= 4096 &&
+           llvm::all_of(V.getName(),
+                        [](unsigned char C) { return isAlnum(C) || C == '_'; });
+  };
+  DenseMap<const Function *, std::optional<unsigned>> Counts;
+  for (const GlobalAlias &A : M.aliases()) {
+    const auto *F = dyn_cast_or_null<Function>(A.getAliasee());
+    if (!F || F->getParent() != &M || F->isDeclaration() || !Ordinary(A) ||
+        !Ordinary(*F) || F->hasSection() || F->hasComdat() ||
+        F->getFunctionType() != A.getValueType() || !A.use_empty() ||
+        A.isUsedByMetadata() || F->isVarArg() || F->arg_size() != 1 ||
+        !F->getArg(0)->getType()->isPointerTy() ||
+        !F->getReturnType()->isVoidTy())
+      return false;
+    Aliases.push_back({A.getName(), F->getName()});
+    // Keep two aliases of every target in full. This preserves both
+    // single-use and address-taken predicates. Only drop additional names
+    // if all other users are also ordinary aliases in the same module.
+    auto [It, Inserted] = Counts.try_emplace(F);
+    if (Inserted && !F->isUsedByMetadata() &&
+        llvm::all_of(F->users(), [&](const User *U) {
+          auto *Other = dyn_cast<GlobalAlias>(U);
+          return Other && Other->getParent() == &M;
+        }))
+      It->second = 0;
+    if (It->second && ++*It->second > 2)
+      Omit.insert(&A);
+  }
+  return !Omit.empty();
+}
+
 bool BitcodeWriter::writeObjectInput(
     const Module &M, SmallVectorImpl<char> &Buffer, DebugObjectSourceMap *Map,
-    bool AllowMachineOnlyUses, function_ref<StringRef(const Function &)> Name) {
+    bool AllowMachineOnlyUses, function_ref<StringRef(const Function &)> Name,
+    SmallVectorImpl<MachineAlias> *Aliases) {
   // Use-list ordering can affect machine-code generation. If the process
   // explicitly forbids writing it, this compilation cannot supply a key.
   if (!M.isMaterialized() || !M.getTargetTriple().isOSBinFormatELF() ||
@@ -5886,10 +5942,16 @@ bool BitcodeWriter::writeObjectInput(
   BitcodeWriter Writer(Buffer);
   MachineUseState Uses;
   Uses.OptimizerInput = !AllowMachineOnlyUses;
+  DenseSet<const Value *> Omit;
+  if (Aliases) {
+    if (!collectMachineAliases(M, *Aliases, Omit))
+      return false;
+    Uses.Omit = &Omit;
+  }
   Writer.writeModuleImpl(M, true, nullptr, false, nullptr, Map, &Uses, Name);
   // The optional symbol table derives from unprojected names. The projected
   // declaration and the complete set of use records remain in the module.
-  if (!Name)
+  if (!Name && !Aliases)
     Writer.writeSymtab();
   Writer.writeStrtab();
   if (!Uses.Complete || (Map && !Map->Valid))
