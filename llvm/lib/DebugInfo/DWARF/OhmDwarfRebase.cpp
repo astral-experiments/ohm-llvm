@@ -171,6 +171,9 @@ struct Advance {
 class Rewriter {
   MemoryBufferRef Old;
   const SourceMap &Map;
+  const CallContinuation *Split = nullptr;
+  const LineMap *SplitFile = nullptr;
+  unsigned SplitStep = 0;
   StringRef Raw;
   RebasedObject Out;
   std::string Problem;
@@ -388,7 +391,9 @@ class Rewriter {
     if (!C.good() || C.At != ProgramStart || U.Files.size() < 2)
       return fail("invalid line header extent");
     Cursor Ops(Data, ProgramStart, End, Problem);
-    uint64_t File = 1;
+    uint64_t File = 1, Column = 0, LastColumn = 0;
+    size_t Prefix = ProgramStart;
+    bool IsStmt = Stmt;
     int64_t Before = 1, After = 1;
     std::optional<Advance> Last;
     std::optional<size_t> RowStart;
@@ -449,6 +454,8 @@ class Rewriter {
           Address = SaturatingAdd(Address, Ops.uleb());
           break;
         case dwarf::DW_LNS_set_column:
+          Column = Ops.uleb();
+          break;
         case dwarf::DW_LNS_set_isa:
           Ops.uleb();
           break;
@@ -476,6 +483,8 @@ class Rewriter {
           Address = SaturatingAdd(Address, uint64_t((255 - OpBase) / Range));
           break;
         case dwarf::DW_LNS_negate_stmt:
+          IsStmt = !IsStmt;
+          break;
         case dwarf::DW_LNS_set_basic_block:
         case dwarf::DW_LNS_set_prologue_end:
         case dwarf::DW_LNS_set_epilogue_begin:
@@ -493,6 +502,44 @@ class Rewriter {
       if (const auto *M = U.Files[File])
         if (auto I = M->find(uint32_t(Before)); I != M->end())
           Want = I->second;
+      if (Split) {
+        bool Matches = U.Files[File] == SplitFile && Before == Split->OldLine;
+        if (!Matches && SplitStep && SplitStep < 4)
+          return fail("nonconsecutive continuation rows");
+        if (Matches) {
+          // A split must preserve the call and its result read as separate
+          // native rows. The first following row becomes a statement. Restore
+          // the original state on the next row before leaving the group.
+          size_t EndPrefix = RowStart.value_or(Start);
+          if (EndSequence || SplitStep >= 4 || !Column || Column > 127 ||
+              EndPrefix - Prefix != (SplitStep == 1 ? 3u : 2u) ||
+              Data[Prefix] != dwarf::DW_LNS_set_column ||
+              uint8_t(Data[Prefix + 1]) != Column ||
+              (SplitStep == 1 &&
+               Data[Prefix + 2] != dwarf::DW_LNS_negate_stmt) ||
+              IsStmt != (SplitStep == 0))
+            return fail("unsupported continuation row");
+          if (SplitStep < 2) {
+            unsigned To = SplitStep ? Split->NewRead : Split->NewCall;
+            if (Column != (SplitStep ? Split->OldRead : Split->OldCall) ||
+                To == LastColumn)
+              return fail("ambiguous continuation column");
+            Out.Bytes[Line->Offset + Prefix + 1] = char(To);
+            Want = Split->NewLine;
+            LastColumn = To;
+          } else {
+            if (Column >= Split->OldRead || Column == LastColumn)
+              return fail("unexpected continuation suffix");
+            std::string Bytes = Data.slice(Prefix, EndPrefix).str();
+            Bytes.push_back(dwarf::DW_LNS_negate_stmt);
+            Resized.push_back({Prefix, EndPrefix, std::move(Bytes)});
+            LastColumn = Column;
+          }
+          ++SplitStep;
+        } else
+          LastColumn = Column;
+        Prefix = Ops.At;
+      }
       int64_t Change;
       if (SubOverflow(Want, After, Change))
         return fail("DWARF requested line delta overflow");
@@ -565,6 +612,8 @@ class Rewriter {
       if (EndSequence) {
         Before = After = 1;
         File = 1;
+        Column = LastColumn = 0;
+        IsStmt = Stmt;
         Ended = true;
       }
     }
@@ -621,6 +670,8 @@ class Rewriter {
     if (!C.good() || C.At != C.End || OldValue != *V)
       return fail("relocated or malformed DIE source line");
     const LineMap *M = Lines.Files[*Index];
+    if (Split && M == SplitFile && OldValue == Split->OldLine)
+      return fail("continuation intersects a DIE coordinate");
     if (!M)
       return true;
     auto It = M->find(static_cast<uint32_t>(*V));
@@ -1016,7 +1067,14 @@ class Rewriter {
 public:
   Rewriter(MemoryBufferRef Input, const SourceMap &Lines)
       : Old(Input), Map(Lines), Raw(Input.getBuffer()) {}
-  Expected<RebasedObject> run() {
+  Expected<RebasedObject> run(const CallContinuation *Continuation = nullptr) {
+    Split = Continuation;
+    if (Split) {
+      auto File = Map.find(Split->Path);
+      if (File == Map.end())
+        return unsupported("unknown continuation source");
+      SplitFile = &File->second;
+    }
     auto Binary = ObjectFile::createObjectFile(Old);
     if (!Binary)
       return Binary.takeError();
@@ -1028,6 +1086,8 @@ public:
     Out.Bytes.assign(Raw.begin(), Raw.end());
     if (!inspectDWARF(*Obj))
       return unsupported(Problem);
+    if (Split && SplitStep != 4)
+      return unsupported("incomplete continuation rows");
     if (!finishResizedLines(*Obj))
       return unsupported(Problem);
     return std::move(Out);
@@ -1079,4 +1139,9 @@ Expected<SourceMap> llvm::ohm::parseSourceMap(StringRef Json) {
 Expected<RebasedObject> llvm::ohm::rebaseDwarf4(MemoryBufferRef Old,
                                                 const SourceMap &Map) {
   return Rewriter(Old, Map).run();
+}
+
+Expected<RebasedObject> llvm::ohm::rebaseDwarf4WithContinuation(
+    MemoryBufferRef Old, const SourceMap &Map, const CallContinuation *Split) {
+  return Rewriter(Old, Map).run(Split);
 }
