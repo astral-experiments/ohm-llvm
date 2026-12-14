@@ -1158,9 +1158,10 @@ static StringRef genericImportPath(StringRef Name, SmallVectorImpl<char> &Out) {
   return StringRef(Out.data(), Out.size());
 }
 
-static bool writeImportSignature(const Module &M, SmallVectorImpl<char> &Key,
-                                 SmallVectorImpl<char> &Imports,
-                                 bool BeforeOptimization) {
+static bool writeImportSignature(
+    const Module &M, SmallVectorImpl<char> &Key,
+    SmallVectorImpl<char> &Imports, bool BeforeOptimization,
+    SmallVectorImpl<MachineCaller> *Callers = nullptr) {
   if (M.getNamedMetadata("llvm.dbg.cu") || !M.getModuleInlineAsm().empty() ||
       !M.alias_empty() || !M.ifunc_empty())
     return false;
@@ -1200,8 +1201,15 @@ static bool writeImportSignature(const Module &M, SmallVectorImpl<char> &Key,
     auto It = Project.find(&F);
     return It == Project.end() ? F.getName() : It->second;
   };
-  return BeforeOptimization ? writeProjectedOptimizerInput(M, Key, GetName)
-                            : writeProjectedMachineInput(M, Key, GetName);
+  if (BeforeOptimization)
+    return writeProjectedOptimizerInput(M, Key, GetName);
+  if (Callers) {
+    if (writeMachineCallerInput(M, Key, GetName, *Callers))
+      return true;
+    Callers->clear();
+    Key.clear();
+  }
+  return writeProjectedMachineInput(M, Key, GetName);
 }
 
 bool ohm::writeProviderOptimizerSignature(const Module &M,
@@ -1214,6 +1222,13 @@ bool ohm::writeMachineImportSignature(const Module &M,
                                       SmallVectorImpl<char> &Key,
                                       SmallVectorImpl<char> &Imports) {
   return writeImportSignature(M, Key, Imports, /*BeforeOptimization=*/false);
+}
+
+bool ohm::writeMachineImportSignature(
+    const Module &M, SmallVectorImpl<char> &Key,
+    SmallVectorImpl<char> &Imports, SmallVectorImpl<MachineCaller> &Callers) {
+  return writeImportSignature(M, Key, Imports, /*BeforeOptimization=*/false,
+                              &Callers);
 }
 
 bool ohm::rebindMachineImports(StringRef Object, StringRef Old,

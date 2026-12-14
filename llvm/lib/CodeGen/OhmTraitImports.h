@@ -15,6 +15,7 @@
 
 namespace llvm {
 class CallBase;
+struct MachineCaller;
 class Module;
 namespace ohm {
 /// Recognize the x86-64 optimization barrier with one integer register input.
@@ -39,6 +40,9 @@ bool writeProviderOptimizerSignature(const Module &M,
 /// impl ordinal. The caller separately binds the exact names in Imports.
 bool writeMachineImportSignature(const Module &M, SmallVectorImpl<char> &Key,
                                  SmallVectorImpl<char> &Imports);
+bool writeMachineImportSignature(const Module &M, SmallVectorImpl<char> &Key,
+                                 SmallVectorImpl<char> &Imports,
+                                 SmallVectorImpl<MachineCaller> &Callers);
 bool rebindMachineImports(StringRef Object, StringRef Old, StringRef Current,
                           SmallVectorImpl<char> &Output);
 

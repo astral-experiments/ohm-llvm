@@ -438,6 +438,66 @@ TEST(DebugObjectUsesTest, AuthenticatesLeafKindsOperandsAndUseOrder) {
   Wide->destroyConstant();
 }
 
+TEST(DebugObjectUsesTest, ProjectsOnlyDirectMachineCallerWords) {
+  auto Key = [](unsigned Line, unsigned Column, StringRef Extra, bool ByVal,
+                SmallVectorImpl<char> &Bytes) {
+    LLVMContext C;
+    SMDiagnostic Error;
+    std::string IR = R"(
+      target triple = "x86_64-unknown-linux-gnu"
+      @anon.0123456789abcdef0123456789abcdef.0 = private unnamed_addr constant [5 x i8] c"f.rs\00", align 1
+      @anon.0123456789abcdef0123456789abcdef.1 = private unnamed_addr constant <{ ptr, [16 x i8] }> <{ ptr @anon.0123456789abcdef0123456789abcdef.0, [16 x i8] c"\04\00\00\00\00\00\00\00\0L\00\00\00\0C\00\00\00" }>, align 8
+      declare void @_Rcallee(ptr)
+      define void @f() {
+      entry:
+        call void @_Rcallee(ptr @anon.0123456789abcdef0123456789abcdef.1)
+        ret void
+      }
+    )";
+    IR[IR.find("\\0L") + 2] = '0' + Line;
+    IR[IR.find("\\0C") + 2] = '0' + Column;
+    IR += Extra.str();
+    auto M = parseAssemblyString(IR, Error, C);
+    if (!M) {
+      ADD_FAILURE() << "invalid test module";
+      return false;
+    }
+    if (ByVal)
+      M->getFunction("_Rcallee")->addParamAttr(
+          0, Attribute::getWithByValType(C, Type::getInt8Ty(C)));
+    SmallVector<MachineCaller, 0> Callers;
+    bool Ok = writeMachineCallerInput(*M, Bytes, {}, Callers);
+    if (Ok) {
+      EXPECT_EQ(Callers.size(), 1u);
+      EXPECT_EQ(Callers.front().Line, Line);
+      EXPECT_EQ(Callers.front().Column, Column);
+      EXPECT_EQ(Callers.front().File, "f.rs");
+    }
+    return Ok;
+  };
+  SmallVector<char, 0> A, B, Changed, Bad;
+  ASSERT_TRUE(Key(1, 4, "", false, A));
+  ASSERT_TRUE(Key(2, 4, "", false, B));
+  EXPECT_EQ(A, B);
+  ASSERT_TRUE(Key(1, 5, "", false, Changed));
+  EXPECT_NE(A, Changed);
+  EXPECT_FALSE(Key(0, 4, "", false, Bad));
+  EXPECT_FALSE(Key(1, 0, "", false, Bad));
+  EXPECT_FALSE(Key(1, 4, "", true, Bad));
+  EXPECT_FALSE(Key(1, 4, "@escape = global ptr @anon.0123456789abcdef0123456789abcdef.1", false, Bad));
+  EXPECT_FALSE(Key(1, 4, R"(@escape = global [16 x i8] c"\04\00\00\00\00\00\00\00\01\00\00\00\04\00\00\00")", false, Bad));
+
+  // A second global sharing the entire initializer must not participate in
+  // the projection. A different filename still shares the same tail bytes.
+  EXPECT_FALSE(Key(1, 4, R"(
+    @escape = global <{ ptr, [16 x i8] }> <{ ptr @anon.0123456789abcdef0123456789abcdef.0, [16 x i8] c"\04\00\00\00\00\00\00\00\01\00\00\00\04\00\00\00" }>
+  )", false, Bad));
+  EXPECT_FALSE(Key(1, 4, R"(
+    @other = private constant [5 x i8] c"g.rs\00"
+    @escape = global <{ ptr, [16 x i8] }> <{ ptr @other, [16 x i8] c"\04\00\00\00\00\00\00\00\01\00\00\00\04\00\00\00" }>
+  )", false, Bad));
+}
+
 TEST(DebugObjectUsesTest, AuthenticatesUnnumberedMetadataOperandOrder) {
   LLVMContext C;
   SMDiagnostic Error;
