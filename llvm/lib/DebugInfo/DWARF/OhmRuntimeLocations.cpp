@@ -348,11 +348,16 @@ class Binding {
 public:
   Binding(const ELF64LEObjectFile &Obj, StringRef B)
       : EF(Obj.getELFFile()), Raw(B) {}
-  Error apply(ArrayRef<Update> Changes, MutableArrayRef<char> Out) {
+  Error apply(ArrayRef<Update> Changes, MutableArrayRef<char> Out,
+              bool MachineOnly = false) {
     if (Out.size() != Raw.size())
       return reject("runtime patch requires the same ELF layout");
     if (Error E = readSections())
       return E;
+    if (MachineOnly && any_of(Names, [](StringRef N) {
+          return N.starts_with(".debug_") || N.starts_with(".zdebug_");
+        }))
+      return reject("machine-only runtime locations require no debug sections");
     indexTuples(Changes);
     std::vector<size_t> Offsets;
     for (const auto &C : Changes) {
@@ -385,6 +390,47 @@ Error llvm::ohm::rebaseRuntimeLocations(MemoryBufferRef Old,
     return reject("requires ELF64 little endian");
   return Binding(*ELF, Old.getBuffer()).apply(*Updates, Result);
 }
+
+bool llvm::ohm::rebaseMachineLocations(StringRef Object,
+                                        ArrayRef<RuntimeLocationChange> Changes,
+                                        SmallVectorImpl<char> &Output) {
+  if (Object.empty() || Changes.empty())
+    return false;
+  std::set<StringRef> Seen;
+  std::vector<Update> Updates;
+  for (const auto &C : Changes) {
+    if (!privateName(C.Global) || !privateName(C.FileGlobal) ||
+        C.File.empty() || C.File.contains('\0') || !C.Before || !C.After ||
+        C.Before == C.After || !C.Column || !Seen.insert(C.Global).second)
+      return false;
+    Updates.push_back({C.Global.str(), C.FileGlobal.str(), C.File.str(), true,
+                       C.Before, C.After, C.Column});
+  }
+  for (const auto &C : Changes)
+    if (Seen.count(C.FileGlobal))
+      return false;
+
+  // Copy even when the input is a packed (possibly unaligned) cache member.
+  // Binding validates every record before writing to the private copy.
+  SmallVector<char> Bytes(Object.begin(), Object.end());
+  MemoryBufferRef Old(StringRef(Bytes.data(), Bytes.size()), "machine object");
+  auto Obj = ObjectFile::createObjectFile(Old);
+  if (!Obj) {
+    consumeError(Obj.takeError());
+    return false;
+  }
+  auto *ELF = dyn_cast<ELF64LEObjectFile>(Obj->get());
+  if (!ELF)
+    return false;
+  if (Error E = Binding(*ELF, Old.getBuffer())
+                    .apply(Updates, Bytes, /*MachineOnly=*/true)) {
+    consumeError(std::move(E));
+    return false;
+  }
+  Output = std::move(Bytes);
+  return true;
+}
+
 extern "C" int ohm_debug_rebase_locations_v1(const void *M, size_t MS,
                                              const void *L, size_t LS,
                                              const void *O, size_t OS,
