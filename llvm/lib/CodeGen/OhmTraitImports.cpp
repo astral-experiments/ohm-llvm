@@ -12,12 +12,13 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
-#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Object/ELFTypes.h"
+#include <set>
 
 #include "llvm/DebugInfo/DWARF/OhmDwarfRebase.h"
 #include "llvm/Support/raw_ostream.h"
@@ -64,10 +65,18 @@ bool canonicalPath(StringRef Path) {
   return true;
 }
 
+struct CallerChange {
+  std::string File;
+  unsigned Before, After, Column;
+  bool Dead;
+};
+
 // Mirror rustc's dwarf_certificate::compare. Require an unambiguous,
 // monotone line mapping for each changed file. Unchanged files must preserve
 // every coordinate. Rebase only after validating the complete certificate.
-bool compareLines(StringRef Previous, StringRef Current, ohm::SourceMap &Map) {
+bool compareLines(StringRef Previous, StringRef Current, ohm::SourceMap &Map,
+                  SmallVectorImpl<CallerChange> &Callers,
+                  std::optional<ohm::CallContinuation> &Split) {
   CertificateReader Old{Previous}, New{Current};
   StringRef OldDir, NewDir, OldDigest, NewDigest;
   if (!Old.header(OldDir, OldDigest) || !New.header(NewDir, NewDigest) ||
@@ -96,7 +105,7 @@ bool compareLines(StringRef Previous, StringRef Current, ohm::SourceMap &Map) {
     }
   }
   if (!Old.word(Count) || !New.word(NewCount) || Count != NewCount ||
-      Old.Bytes.size() != uint64_t(Count) * 8 ||
+      Old.Bytes.size() < uint64_t(Count) * 8 ||
       Old.Bytes.size() != New.Bytes.size())
     return false;
   for (size_t I = 0; I < Count; ++I) {
@@ -111,6 +120,67 @@ bool compareLines(StringRef Previous, StringRef Current, ohm::SourceMap &Map) {
         return false;
     } else if (It->second.try_emplace(From, To).first->second != To)
       return false;
+  }
+  if (!Old.Bytes.empty()) {
+    auto pair = [&](uint32_t &N) {
+      uint32_t Other;
+      return Old.word(N) && New.word(Other) && N == Other;
+    };
+    auto move = [&](unsigned File, unsigned Before, unsigned After) {
+      auto It = Map.find(Paths[File]);
+      return Before && After &&
+             (It == Map.end()
+                  ? Before == After
+                  : It->second.try_emplace(Before, After).first->second ==
+                        After);
+    };
+    if (!pair(Count) || Count > Old.Bytes.size() / 20)
+      return false;
+    for (unsigned I = 0; I != Count; ++I) {
+      unsigned F, A, Call, Read, Open, B, NewCall, NewRead, NewOpen;
+      if (!pair(F) || F >= Paths.size() || !Old.word(A) || !Old.word(Call) ||
+          !Old.word(Read) || !Old.word(Open) || !New.word(B) ||
+          !New.word(NewCall) || !New.word(NewRead) || !New.word(NewOpen))
+        return false;
+      if (Call == NewCall && Read == NewRead) {
+        if (!move(F, A, B) || !move(F, Open, NewOpen))
+          return false;
+        continue;
+      }
+      // A split introduces exactly two new lines, the expression and the
+      // following brace. The unmodified prefix remains on its original line.
+      auto File = Map.find(Paths[F]);
+      if (Split || File == Map.end() || !A || A != Open || !B ||
+          NewOpen != B + 1 || !NewOpen || !Read || !NewRead || Call <= Read ||
+          Call > 127 || NewCall > 127 || NewCall <= NewRead ||
+          Call - Read != NewCall - NewRead || !File->second.count(A) ||
+          File->second.at(A) + 1 != B)
+        return false;
+      Split =
+          ohm::CallContinuation{Paths[F], A, Call, Read, B, NewCall, NewRead};
+    }
+    if (!pair(Count) || Count > Old.Bytes.size() / 16)
+      return false;
+    for (unsigned I = 0; I != Count; ++I) {
+      unsigned F, A, B, Col, Dead;
+      if (!pair(F) || F >= Paths.size() || !Old.word(A) || !New.word(B) ||
+          !pair(Col) || !Col || !pair(Dead) || Dead > 1 || !move(F, A, B))
+        return false;
+      if (A == B)
+        continue;
+      StringRef Path = Paths[F];
+      if (!Path.consume_front(OldDir) || !Path.consume_front("/") ||
+          Path.empty())
+        return false;
+      Callers.push_back({Path.str(), A, B, Col, bool(Dead)});
+    }
+    if (!Old.Bytes.empty() || !New.Bytes.empty())
+      return false;
+    if (Split) {
+      for (auto [From, To] : Map.at(Split->Path))
+        if (To == Split->NewLine || To == Split->NewLine + 1)
+          return false;
+    }
   }
   for (const auto &File : Map) {
     uint32_t Last = 0;
@@ -373,7 +443,8 @@ bool ohm::writeTraitImportSignature(const Module &M, SmallVectorImpl<char> &Key,
 // indices: relocations and all index-based metadata keep their targets.
 static bool renameObjectImports(StringRef Object,
                                 const StringMap<StringRef> &Renames,
-                                SmallVectorImpl<char> &Output) {
+                                SmallVectorImpl<char> &Output,
+                                ArrayRef<CallerChange> Callers = {}) {
   using Header = object::ELF64LE::Ehdr;
   using Section = object::ELF64LE::Shdr;
   using Symbol = object::ELF64LE::Sym;
@@ -492,6 +563,120 @@ static bool renameObjectImports(StringRef Object,
   }
   if (Seen.size() != Renames.size())
     return false;
+  // A private rustc caller record occupies one 24-byte relocation-bearing
+  // section. Match by the resolved filename bytes and the entire old tuple,
+  // never by a guessed symbol suffix. A dead formal must have disappeared.
+  SmallVector<std::pair<size_t, unsigned>> LinePatches;
+  if (!Callers.empty()) {
+    DenseMap<uint32_t, const Section *> Relocs;
+    SmallVector<std::pair<size_t, size_t>, 0> Ranges;
+    for (const auto &S : Sections) {
+      if (S.sh_type == ELF::SHT_RELA &&
+          !Relocs.try_emplace(S.sh_info, &S).second)
+        return false;
+      if (S.sh_type != ELF::SHT_NOBITS && S.sh_size)
+        Ranges.emplace_back(S.sh_offset, S.sh_offset + S.sh_size);
+    }
+    llvm::sort(Ranges);
+    size_t End = sizeof(Header);
+    for (auto [Begin, Next] : Ranges) {
+      if (Begin < End)
+        return false;
+      End = Next;
+    }
+    using Position = std::tuple<StringRef, unsigned, unsigned>;
+    std::map<Position, const CallerChange *> Wanted;
+    std::set<Position> Destinations;
+    for (const auto &C : Callers)
+      if (!Wanted.emplace(Position{C.File, C.Before, C.Column}, &C).second ||
+          !Destinations.emplace(C.File, C.After, C.Column).second)
+        return false;
+    // Unused IR arguments can survive lowering (e.g. optnone or a shared
+    // .data.rel.ro). Section names can't prove absence. Require each live
+    // tail to be unique in the original bytes, and no unused or replacement
+    // tail anywhere. Bound the work for objects with many moved records.
+    if (Callers.size() > (64u << 20) / Object.size())
+      return false;
+    for (const auto &C : Callers) {
+      char Tail[16];
+      support::endian::write64le(Tail, C.File.size());
+      support::endian::write32le(Tail + 8, C.Before);
+      support::endian::write32le(Tail + 12, C.Column);
+      StringRef Pattern(Tail, sizeof(Tail));
+      size_t First = Object.find(Pattern);
+      if ((First == StringRef::npos) != C.Dead ||
+          (!C.Dead && Object.find(Pattern, First + 1) != StringRef::npos))
+        return false;
+      support::endian::write32le(Tail + 8, C.After);
+      if (Object.contains(Pattern))
+        return false;
+    }
+    DenseMap<unsigned, unsigned> Owners;
+    for (auto [I, S] : enumerate(Sections)) {
+      if (S.sh_type != ELF::SHT_PROGBITS || S.sh_size != 24 ||
+          S.sh_flags != (ELF::SHF_ALLOC | ELF::SHF_WRITE) ||
+          S.sh_addralign != 8 || S.sh_name >= Table.size() ||
+          !StringRef(Table.data() + S.sh_name)
+               .starts_with(".data.rel.ro..Lanon."))
+        continue;
+      auto *Rel = Relocs.lookup(I);
+      if (!Rel || Rel->sh_size != sizeof(Relocation))
+        continue;
+      Relocation R;
+      memcpy(&R, Object.data() + Rel->sh_offset, sizeof(R));
+      if (R.r_offset || R.getType(false) != ELF::R_X86_64_64 ||
+          R.getSymbol(false) >= Symbols.size() || R.r_addend < 0)
+        continue;
+      const Symbol &Sym = Symbols[R.getSymbol(false)];
+      if (Sym.getType() != ELF::STT_SECTION ||
+          Sym.getBinding() != ELF::STB_LOCAL || Sym.st_value || Sym.st_size ||
+          !Sym.st_shndx || Sym.st_shndx >= Sections.size())
+        continue;
+      const auto &Str = Sections[Sym.st_shndx];
+      if (Str.sh_type != ELF::SHT_PROGBITS ||
+          Str.sh_flags !=
+              (ELF::SHF_ALLOC | ELF::SHF_MERGE | ELF::SHF_STRINGS) ||
+          Str.sh_entsize != 1 || uint64_t(R.r_addend) >= Str.sh_size)
+        continue;
+      const char *Data = Object.data() + S.sh_offset;
+      uint64_t Size = support::endian::read64le(Data + 8);
+      if (!Size || Size >= Str.sh_size - R.r_addend)
+        continue;
+      StringRef Name = Object.substr(Str.sh_offset + R.r_addend, Size + 1);
+      if (Name.back() || support::endian::read64le(Data))
+        continue;
+      Position Key{Name.drop_back(), support::endian::read32le(Data + 16),
+                   support::endian::read32le(Data + 20)};
+      auto It = Wanted.find(Key);
+      if (It == Wanted.end()) {
+        if (Destinations.count(Key))
+          return false;
+        continue;
+      }
+      if (!It->second || It->second->Dead || S.sh_offset < sizeof(Header))
+        return false;
+      LinePatches.emplace_back(S.sh_offset + 16, It->second->After);
+      Owners.try_emplace(I, 0);
+      It->second = nullptr;
+    }
+    for (const auto &W : Wanted)
+      if (W.second && !W.second->Dead)
+        return false;
+    // Use the same RIP-relative address checks as for imported data.
+    for (auto [I, S] : enumerate(Symbols)) {
+      auto It = Owners.find(S.st_shndx);
+      if (It == Owners.end())
+        continue;
+      if (S.getType() != ELF::STT_SECTION || S.getBinding() != ELF::STB_LOCAL ||
+          S.st_value || S.st_size || It->second++)
+        return false;
+      DataImports.insert(I);
+      Changed.insert(I);
+    }
+    for (auto [Index, Count] : Owners)
+      if (Count != 1)
+        return false;
+  }
   // Every surviving reference must be an ordinary code relocation. In
   // particular refuse imports that occur as addresses in data or DWARF.
   SmallDenseSet<size_t> Referenced;
@@ -552,6 +737,9 @@ static bool renameObjectImports(StringRef Object,
                  sizeof(Prev));
           unsigned Type = Prev.getType(false);
           uint64_t Width = Type == ELF::R_X86_64_PC32 ||
+                                   Type == ELF::R_X86_64_GOTPCREL ||
+                                   Type == ELF::R_X86_64_GOTPCRELX ||
+                                   Type == ELF::R_X86_64_REX_GOTPCRELX ||
                                    Type == ELF::R_X86_64_PLT32
                                ? 4
                                : 16;
@@ -587,6 +775,8 @@ static bool renameObjectImports(StringRef Object,
   StrSec.sh_size = Builder.getSize();
   H.e_shoff = alignTo(StrSec.sh_offset + StrSec.sh_size, 8);
   Output.assign(Object.begin(), Object.begin() + StrSec.sh_offset);
+  for (auto [Off, Line] : LinePatches)
+    support::endian::write32le(Output.data() + Off, Line);
   Output.resize(H.e_shoff + H.e_shnum * sizeof(Section), 0);
   memcpy(Output.data(), &H, sizeof(Header));
   memcpy(Output.data() + SymSec->sh_offset, Symbols.data(), SymSec->sh_size);
@@ -624,20 +814,24 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
   if (BeforeLines == AfterLines)
     return !Renames.empty() && renameObjectImports(Object, Renames, Output);
   SourceMap Map;
-  if (!compareLines(BeforeLines, AfterLines, Map))
+  SmallVector<CallerChange, 0> Callers;
+  std::optional<CallContinuation> Split;
+  if (!compareLines(BeforeLines, AfterLines, Map, Callers, Split))
     return false;
-  auto Rebased =
-      rebaseDwarf4(MemoryBufferRef(Object, "cached trait donor"), Map);
+  auto Rebased = rebaseDwarf4WithContinuation(
+      MemoryBufferRef(Object, "cached trait donor"), Map,
+      Split ? &*Split : nullptr);
   if (!Rebased) {
     consumeError(Rebased.takeError());
     return false;
   }
-  if (Renames.empty()) {
+  if (Renames.empty() && Callers.empty()) {
     Output.assign(Rebased->Bytes.begin(), Rebased->Bytes.end());
     return true;
   }
   return renameObjectImports(
-      StringRef(Rebased->Bytes.data(), Rebased->Bytes.size()), Renames, Output);
+      StringRef(Rebased->Bytes.data(), Rebased->Bytes.size()), Renames, Output,
+      Callers);
 }
 
 // A monomorphic receiver and trait, with a single nominal method type

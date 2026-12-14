@@ -9,6 +9,7 @@
 #ifndef LLVM_LIB_BITCODE_WRITER_DWARFLINECERTIFICATE_H
 #define LLVM_LIB_BITCODE_WRITER_DWARFLINECERTIFICATE_H
 
+#include "OhmCallerLocationProof.h"
 #include "ValueEnumerator.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -41,6 +42,11 @@ class DwarfLineCertificate {
   llvm::StringRef CompilationDirectory;
   bool Valid = true;
   llvm::DenseSet<const llvm::DILexicalBlock *> ProjectedColumns;
+
+  llvm::DebugObjectSourceMap CallerMap;
+  llvm::DenseMap<const Metadata *, unsigned> ProjectedCalls;
+  llvm::SmallVector<std::array<unsigned, 5>, 0> Transfers;
+  llvm::SmallVector<std::array<unsigned, 4>, 0> Callers;
 
   void flushRecords() {
     RecordHash.update(llvm::ArrayRef(
@@ -223,6 +229,243 @@ public:
         ProjectedColumns.insert(Block);
   }
 
+  // A split may change the source line equality at the end of the
+  // expression. Require a straight-line test of the returned value with
+  // the branch itself attributed to a separate, unchanged position.
+  static bool
+  returnsToTest(const llvm::CallInst *Call, const llvm::LoadInst *Read,
+                llvm::SmallPtrSetImpl<const llvm::Instruction *> &Uses) {
+    using namespace llvm;
+    if (!Call->getCalledFunction() ||
+        !Call->getCalledFunction()->isDeclaration() || !Read->isSimple() ||
+        !Read->getType()->isIntegerTy())
+      return false;
+    auto *Branch = dyn_cast<CondBrInst>(Call->getParent()->getTerminator());
+    auto *A = Call->getDebugLoc().get();
+    auto *B = Read->getDebugLoc().get();
+    if (!Branch || !Branch->getDebugLoc())
+      return false;
+    auto *End = Branch->getDebugLoc().get();
+    if (End == A || End == B || End->getScope() != A->getScope() ||
+        End->getInlinedAt() || !End->getColumn() || !End->getLine())
+      return false;
+    SmallVector<const Instruction *> Chain;
+    bool Compared = false;
+    for (const Instruction *I = Read; I != Branch; I = I->getNextNode()) {
+      if (!I || !I->hasOneUse() || *I->user_begin() != I->getNextNode() ||
+          (I->getDebugLoc().get() != B && I->getDebugLoc().get() != End))
+        return false;
+      if (auto *Cmp = dyn_cast<ICmpInst>(I)) {
+        if (Compared || !isa<ConstantInt>(Cmp->getOperand(1)))
+          return false;
+        Compared = true;
+      } else if (auto *Select = dyn_cast<SelectInst>(I)) {
+        if (!isa<ConstantInt>(Select->getTrueValue()) ||
+            !isa<ConstantInt>(Select->getFalseValue()))
+          return false;
+      } else if (I != Read && !isa<TruncInst>(I))
+        return false;
+      Chain.push_back(I);
+    }
+    if (!Compared)
+      return false;
+    Uses.insert(Chain.begin(), Chain.end());
+    Uses.insert(Call);
+    if (auto *Life = dyn_cast_or_null<IntrinsicInst>(Call->getPrevNode()))
+      if (Life->getIntrinsicID() == Intrinsic::lifetime_start &&
+          Life->getArgOperand(0) == Read->getPointerOperand())
+        Uses.insert(Life);
+    return true;
+  }
+
+  // For a direct call with a hidden data argument and an aggregate
+  // result, moving the expression to a continuation line may move both
+  // the call and the following read. Keep their identities and relative
+  // columns. A later native check must witness the exact row transition.
+  llvm::DebugObjectSourceMap *prepareDataCalls(
+      const llvm::Module &M,
+      llvm::function_ref<llvm::StringRef(const llvm::GlobalObject &)> Name) {
+    using namespace llvm;
+    if (!M.getTargetTriple().isX86() || !M.getTargetTriple().isOSLinux() ||
+        !M.getDataLayout().isLittleEndian() ||
+        M.getDataLayout().getPointerSizeInBits() != 64)
+      return nullptr;
+    // A separate scope with the same position could make a merged row
+    // indistinguishable from the expression. Reject reused coordinates,
+    // inlined-at anchors and subprograms with independent key statements.
+    DenseMap<uint64_t, unsigned> Positions;
+    auto Key = [](auto *N) {
+      return (uint64_t(N->getLine()) << 16) | N->getColumn();
+    };
+    for (auto *MD : Visited) {
+      if (auto *SP = dyn_cast<DISubprogram>(MD);
+          SP && SP->getKeyInstructionsEnabled())
+        return nullptr;
+      if (auto *B = dyn_cast<DILexicalBlock>(MD))
+        ++Positions[Key(B)];
+      if (auto *L = dyn_cast<DILocation>(MD)) {
+        ++Positions[Key(L)];
+        if (L->getInlinedAt())
+          ++Positions[Key(L->getInlinedAt())];
+      }
+    }
+    // Validate ownership and observed instructions before committing any
+    // line ranks, bitcode records or substituted constant data. An ineligible
+    // module may still use the exact caller records and import projection.
+    struct Expression {
+      const DILocation *Call, *Read;
+      const DILexicalBlock *Block;
+    };
+    SmallVector<Expression, 4> Expressions;
+    DenseSet<const Metadata *> Proposed;
+    SmallPtrSet<const Instruction *, 32> Uses;
+    StringMap<const File *> Sources;
+    for (const auto &G : M.globals()) {
+      if (Name(G) == G.getName())
+        continue;
+      for (const Use &U : G.uses()) {
+        auto *Call = dyn_cast<CallInst>(U.getUser());
+        if (!Call || !Call->getDebugLoc() || Call->arg_empty() ||
+            !Call->paramHasAttr(0, Attribute::StructRet))
+          continue;
+        auto *Read = dyn_cast_or_null<LoadInst>(Call->getNextNode());
+        if (!Read || Read->getPointerOperand() != Call->getArgOperand(0))
+          continue;
+        const DILocation *A = Call->getDebugLoc(), *B = Read->getDebugLoc();
+        auto *Block = dyn_cast<DILexicalBlock>(A->getScope());
+        if (!B || !Block || !ProjectedColumns.contains(Block) ||
+            A->getInlinedAt() || B->getInlinedAt() || A->isImplicitCode() ||
+            B->isImplicitCode() || A->getAtomGroup() || B->getAtomGroup() ||
+            Positions.lookup(Key(A)) != 1 || Positions.lookup(Key(B)) != 1 ||
+            A->getScope() != B->getScope() || A->getLine() != B->getLine() ||
+            A->getColumn() <= B->getColumn() || A->getColumn() > 127 ||
+            !B->getColumn() || !A->getLine() ||
+            (Block->getLine() != A->getLine() &&
+             Block->getLine() != A->getLine() + 1) ||
+            Proposed.contains(Block))
+          continue;
+        const File *F = A->getFile();
+        if (!F || F->getDirectory() != CompilationDirectory ||
+            !F->getChecksum() || F->getFilename().empty() ||
+            sys::path::is_absolute(F->getFilename()) ||
+            !returnsToTest(Call, Read, Uses))
+          continue;
+        Proposed.insert(A);
+        Proposed.insert(B);
+        Proposed.insert(Block);
+        Expressions.push_back({A, B, Block});
+        Sources.try_emplace(F->getFilename(), F);
+      }
+    }
+    if (Sources.empty())
+      return nullptr;
+    for (auto &F : M)
+      for (auto &BB : F)
+        for (auto &I : BB)
+          if (I.getDebugLoc() && Proposed.contains(I.getDebugLoc().get()) &&
+              !Uses.contains(&I))
+            return nullptr;
+    struct Location {
+      const GlobalVariable *Global;
+      const ConstantDataArray *Tail;
+      const File *Source;
+      unsigned Index, Line, Column;
+      bool Unused;
+    };
+    SmallVector<Location, 0> Locations;
+    DenseSet<const ConstantDataArray *> Tails;
+    DenseSet<const GlobalVariable *> Owners;
+    SmallPtrSet<const GlobalVariable *, 4> Paths;
+    for (auto [Index, G] : enumerate(M.globals())) {
+      auto R = ohm_location::readRecord(G);
+      if (!R || !R->HasColumn || !G.getInitializer()->hasOneUse() ||
+          G.getInitializer()->isUsedByMetadata())
+        continue;
+      auto *F = Sources.lookup(R->Path);
+      if (!F)
+        continue;
+      if (!all_of(G.uses(), [](const Use &U) {
+            auto *C = dyn_cast<CallBase>(U.getUser());
+            return C && C->getCalledFunction() &&
+                   C->getFunctionType() ==
+                       C->getCalledFunction()->getFunctionType();
+          }))
+        continue;
+      bool Unused = false;
+      if (!ohm_location::addressOnly(G)) {
+        if (G.use_empty() || !all_of(G.uses(), [](const Use &U) {
+              const Function *Callee = nullptr;
+              unsigned I;
+              return ohm_location::passedToCallee(U, Callee, I) &&
+                     Callee->hasLocalLinkage() && !Callee->isDeclaration() &&
+                     Callee->getArg(I)->use_empty() &&
+                     !Callee->getArg(I)->isUsedByMetadata();
+            }))
+          continue;
+        Unused = true;
+      }
+      std::string Tail = R->Tail->getAsString().str();
+      unsigned Line = support::endian::read32le(Tail.data() + 8);
+      unsigned Column = support::endian::read32le(Tail.data() + 12);
+      if (!Line || !Column)
+        continue;
+      Paths.insert(R->File);
+      Owners.insert(&G);
+      if (!Tails.insert(R->Tail).second)
+        return nullptr;
+      Locations.push_back(
+          {&G, R->Tail, F, unsigned(Index), Line, Column, Unused});
+    }
+    // The anonymous .Lanon suffix is assigned after optimization. Prove
+    // exclusive ownership of each filename before matching its sections by
+    // value. A GEP, alias, alternative layout or unproved user rules it out.
+    for (auto *Path : Paths) {
+      for (auto *User : Path->users()) {
+        auto *Init = dyn_cast<ConstantStruct>(User);
+        if (!Init || !Init->hasOneUse() ||
+            !Owners.contains(dyn_cast<GlobalVariable>(*Init->user_begin())))
+          return nullptr;
+      }
+      StringRef Bytes =
+          cast<ConstantDataArray>(Path->getInitializer())->getAsString();
+      for (const auto &G : M.globals())
+        if (&G != Path && G.hasInitializer())
+          if (auto *C = dyn_cast<ConstantDataSequential>(G.getInitializer()))
+            if (C->getRawDataValues().contains(Bytes))
+              return nullptr;
+    }
+    for (auto [A, B, Block] : Expressions) {
+      unsigned Index = 3 * Transfers.size();
+      unsigned F = file(A->getFile());
+      ProjectedCalls[A] = Index;
+      ProjectedCalls[B] = Index + 1;
+      ProjectedCalls[Block] = Index + 2;
+      Transfers.push_back(
+          {F, A->getLine(), A->getColumn(), B->getColumn(), Block->getLine()});
+      appendRecord(0, 1, {F, A->getColumn() - B->getColumn()});
+    }
+    for (auto [G, Data, F, Index, Line, Column, Unused] : Locations) {
+      unsigned Rank = line(F, Line);
+      appendRecord(0, 2, {Index, file(F), Rank, Column, Unused});
+      std::string Tail = Data->getAsString().str();
+      support::endian::write32le(Tail.data() + 8, Rank);
+      CallerMap.CallerTails.try_emplace(Data, std::move(Tail));
+      CallerMap.CallerInitializers.insert(G->getInitializer());
+      Callers.push_back({file(F), Line, Column, Unused});
+    }
+    return Locations.empty() ? nullptr : &CallerMap;
+  }
+
+  template <typename Node> unsigned expressionLine(const Node *N) {
+    auto I = ProjectedCalls.find(N);
+    return I == ProjectedCalls.end() ? line(N->getFile(), N->getLine())
+                                     : UINT32_MAX - I->second;
+  }
+
+  unsigned expressionColumn(const llvm::DILocation *N) {
+    return ProjectedCalls.contains(N) ? 0 : N->getColumn();
+  }
+
   unsigned lexicalColumn(const llvm::DILexicalBlock *Block) const {
     // Columns are 16 bit values. Use an out-of-domain marker so a block
     // previously eligible for projection never aliases an exact record.
@@ -282,7 +525,7 @@ public:
 
   bool write(llvm::StringRef Bitcode, llvm::StringRef ModuleIdentifier,
              llvm::raw_ostream &Out) {
-    if (!Valid)
+    if (!Valid || !CallerMap.Valid)
       return false;
     llvm::BLAKE3 Hash;
     Hash.update(llvm::arrayRefFromStringRef("ohm-line-record-certificate-v1"));
@@ -334,6 +577,16 @@ public:
     for (auto [F, N] : Lines) {
       Word(F);
       Word(N);
+    }
+    if (!Transfers.empty()) {
+      Word(Transfers.size());
+      for (auto Transfer : Transfers)
+        for (auto V : Transfer)
+          Word(V);
+      Word(Callers.size());
+      for (auto Caller : Callers)
+        for (auto V : Caller)
+          Word(V);
     }
     if (Bytes.size() > 128 * 1024 * 1024)
       return false;
