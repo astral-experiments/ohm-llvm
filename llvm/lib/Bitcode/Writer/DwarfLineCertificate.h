@@ -43,6 +43,8 @@ class DwarfLineCertificate {
   bool Valid = true;
   llvm::DenseSet<const llvm::DILexicalBlock *> ProjectedColumns;
 
+  llvm::DenseSet<const llvm::DILexicalBlock *> CheckedColumns;
+  llvm::SmallVector<unsigned, 0> Columns;
   llvm::DebugObjectSourceMap CallerMap;
   llvm::DenseMap<const Metadata *, unsigned> ProjectedCalls;
   llvm::SmallVector<std::array<unsigned, 5>, 0> Transfers;
@@ -192,26 +194,30 @@ public:
   // position distinct from every other lexical block and instruction.
   void findProjectableColumns() {
     using namespace llvm;
-    DenseMap<uint64_t, const DILexicalBlock *> Positions;
+    using Position = std::pair<const DIFile *, uint64_t>;
+    DenseMap<Position, const DILexicalBlock *> Positions;
+    DenseSet<uint64_t> Seen, Duplicate;
     DenseSet<const DILexicalBlock *> Excluded;
-    auto Record = [&](unsigned Line, unsigned Column,
-                      const DILexicalBlock *Block) {
-      if (Line && Column) {
+    auto Record = [&](auto *Node, const DILexicalBlock *Block) {
+      if (Node->getLine() && Node->getColumn()) {
+        uint64_t Key = (uint64_t(Node->getLine()) << 16) | Node->getColumn();
+        if (!Seen.insert(Key).second)
+          Duplicate.insert(Key);
         auto [It, Inserted] =
-            Positions.try_emplace((uint64_t(Line) << 16) | Column, Block);
+            Positions.try_emplace(Position{Node->getFile(), Key}, Block);
         if (!Inserted)
           It->second = nullptr;
       }
     };
     for (const auto *MD : Visited) {
       if (const auto *Loc = dyn_cast<DILocation>(MD))
-        Record(Loc->getLine(), Loc->getColumn(), nullptr);
+        Record(Loc, nullptr);
       auto *Scope = dyn_cast<DILexicalBlockBase>(MD);
       if (!Scope)
         continue;
       auto *Block = dyn_cast<DILexicalBlock>(Scope);
       if (Block)
-        Record(Block->getLine(), Block->getColumn(), Block);
+        Record(Block, Block);
       if (Block && Block->getFile() &&
           Block->getFile() == Block->getScope()->getFile())
         continue;
@@ -224,9 +230,18 @@ public:
         Scope = dyn_cast<DILexicalBlockBase>(Scope->getScope());
       }
     }
-    for (auto [Position, Block] : Positions)
-      if (Block && Block->isDistinct() && !Excluded.contains(Block))
-        ProjectedColumns.insert(Block);
+    // Line ranks and the file operand preserve same-file equalities. Keep
+    // same-file collisions exact in the key. A different file can move onto
+    // this line or off it without changing the opening brace. Preserve its
+    // column in the proof even in that case, and forbid changing it if either
+    // side has any collision. The transfer path still needs global uniqueness.
+    for (auto [Pos, Block] : Positions) {
+      if (Block && Block->isDistinct() && !Excluded.contains(Block)) {
+        CheckedColumns.insert(Block);
+        if (!Duplicate.contains(Pos.second))
+          ProjectedColumns.insert(Block);
+      }
+    }
   }
 
   // A split may change the source line equality at the end of the
@@ -466,10 +481,14 @@ public:
     return ProjectedCalls.contains(N) ? 0 : N->getColumn();
   }
 
-  unsigned lexicalColumn(const llvm::DILexicalBlock *Block) const {
-    // Columns are 16 bit values. Use an out-of-domain marker so a block
-    // previously eligible for projection never aliases an exact record.
-    return ProjectedColumns.contains(Block) ? 1u << 16 : Block->getColumn();
+  unsigned lexicalColumn(const llvm::DILexicalBlock *Block) {
+    if (!CheckedColumns.contains(Block))
+      return Block->getColumn();
+    // Bind each proof word to the corresponding lexical record in bitcode
+    // order. The marker is outside the 16-bit domain of actual columns.
+    Columns.push_back(Block->getColumn() |
+                      (unsigned(ProjectedColumns.contains(Block)) << 16));
+    return 1u << 16;
   }
 
   uint32_t file(const File *F) {
@@ -528,7 +547,9 @@ public:
     if (!Valid || !CallerMap.Valid)
       return false;
     llvm::BLAKE3 Hash;
-    Hash.update(llvm::arrayRefFromStringRef("ohm-line-record-certificate-v1"));
+    Hash.update(llvm::arrayRefFromStringRef(
+        Columns.empty() ? "ohm-line-record-certificate-v1"
+                        : "ohm-line-record-certificate-columns-v2"));
     auto HashField = [&](llvm::ArrayRef<uint8_t> Bytes) {
       uint64_t Size = Bytes.size();
       std::array<uint8_t, 8> Length;
@@ -578,7 +599,7 @@ public:
       Word(F);
       Word(N);
     }
-    if (!Transfers.empty()) {
+    if (!Transfers.empty() || !Columns.empty()) {
       Word(Transfers.size());
       for (auto Transfer : Transfers)
         for (auto V : Transfer)
@@ -587,6 +608,11 @@ public:
       for (auto Caller : Callers)
         for (auto V : Caller)
           Word(V);
+      if (!Columns.empty()) {
+        Word(Columns.size());
+        for (unsigned Column : Columns)
+          Word(Column);
+      }
     }
     if (Bytes.size() > 128 * 1024 * 1024)
       return false;
