@@ -808,6 +808,35 @@ static std::string withCaller(bool Moved, bool Split = false) {
       .str();
 }
 
+TEST(OhmTraitImports, RebindsCallerWithoutSplittingSharedRows) {
+  auto Example = [](bool Moved, bool Match) {
+    std::string IR = withCaller(Moved);
+    // The branch shares the aggregate call location. It cannot be split,
+    // but the unrelated caller record has its own exact source coordinate.
+    auto Branch = IR.find("!dbg !12");
+    IR.replace(Branch, 8, "!dbg !10");
+    if (Match)
+      IR.replace(IR.find("!dbg !13"), 8, "!dbg !14");
+    return IR;
+  };
+  auto Old = Example(false, true);
+  auto New = Example(true, true);
+  Bytes Before, Fresh, Output, Key, NewKey, Manifest, NewManifest;
+  ASSERT_TRUE(snapshot(Old, Key, Manifest));
+  ASSERT_TRUE(snapshot(New, NewKey, NewManifest));
+  ASSERT_EQ(Key, NewKey);
+  ASSERT_TRUE(emit(Old, Before, true));
+  ASSERT_TRUE(emit(New, Fresh, true));
+  ASSERT_TRUE(ohm::rebindTraitImports(bytes(Before), bytes(Manifest),
+                                      bytes(NewManifest), Output));
+  EXPECT_EQ(Output, Fresh);
+
+  Bytes Wrong, Other;
+  ASSERT_TRUE(snapshot(Example(false, false), Wrong, Manifest));
+  ASSERT_TRUE(snapshot(Example(true, false), Other, NewManifest));
+  EXPECT_NE(Wrong, Other);
+}
+
 TEST(OhmTraitImports, RelocatesOnlyVerifiedCallerRecords) {
   auto Old = withCaller(false);
   auto New = withCaller(true);
