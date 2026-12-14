@@ -69,6 +69,7 @@ struct CallerChange {
   std::string File;
   unsigned Before, After, Column;
   bool Dead;
+  std::string Getter = {};
 };
 
 // Mirror rustc's dwarf_certificate::compare. Require an unambiguous,
@@ -121,7 +122,29 @@ bool compareLines(StringRef Previous, StringRef Current, ohm::SourceMap &Map,
     } else if (It->second.try_emplace(From, To).first->second != To)
       return false;
   }
-  if (!Old.Bytes.empty()) {
+  if (Old.Bytes.size() >= 4 &&
+      support::endian::read32le(Old.Bytes.data()) == UINT32_MAX) {
+    if (!Old.word(Count) || !New.word(NewCount) || Count != NewCount ||
+        !Old.word(Count) || !New.word(NewCount) || Count != NewCount ||
+        !Count || Count > Old.Bytes.size() / 12)
+      return false;
+    SmallDenseSet<StringRef> Getters;
+    for (unsigned I = 0; I != Count; ++I) {
+      StringRef Path, Other, Getter, NewGetter;
+      unsigned A, B;
+      if (!Old.field(Path) || !New.field(Other) || Path != Other ||
+          Path.empty() || Path.contains('\0') || !Old.field(Getter) ||
+          !New.field(NewGetter) || Getter != NewGetter ||
+          !Getter.starts_with("_R") || !Getters.insert(Getter).second ||
+          !all_of(Getter, [](char C) { return isAlnum(C) || C == '_'; }) ||
+          !Old.word(A) || !New.word(B) || !A || !B)
+        return false;
+      if (A != B)
+        Callers.push_back({Path.str(), A, B, 0, false, Getter.str()});
+    }
+    if (!Old.Bytes.empty() || !New.Bytes.empty())
+      return false;
+  } else if (!Old.Bytes.empty()) {
     auto pair = [&](uint32_t &N) {
       uint32_t Other;
       return Old.word(N) && New.word(Other) && N == Other;
@@ -659,10 +682,22 @@ static bool renameObjectImports(StringRef Object,
   }
   SmallVector<StringRef> Names;
   SmallDenseSet<size_t> Changed, DataImports;
+  DenseMap<size_t, StringRef> GetterSymbols;
+  DenseMap<StringRef, unsigned> GetterSections;
+  for (const auto &C : Callers)
+    if (!C.Getter.empty())
+      GetterSections.try_emplace(C.Getter, 0);
   for (auto &S : Symbols) {
     if (S.st_name >= Table.size())
       return false;
     StringRef Name(Table.data() + S.st_name);
+    if (auto It = GetterSections.find(Name); It != GetterSections.end()) {
+      if (It->second || S.getType() != ELF::STT_FUNC ||
+          S.getBinding() != ELF::STB_LOCAL || S.st_value || S.st_size != 8 ||
+          !S.st_shndx || S.st_shndx >= Sections.size())
+        return false;
+      It->second = S.st_shndx;
+    }
     // Keep any use of ELF version syntax for either name out of replay.
     StringRef Base = Name.split('@').first;
     if (Destinations.contains(Base) || (Base != Name && Renames.contains(Base)))
@@ -737,6 +772,7 @@ static bool renameObjectImports(StringRef Object,
         return false;
     }
     DenseMap<unsigned, unsigned> Owners;
+    DenseMap<unsigned, StringRef> Getters;
     for (auto [I, S] : enumerate(Sections)) {
       if (S.sh_type != ELF::SHT_PROGBITS || S.sh_size != 24 ||
           S.sh_flags != (ELF::SHF_ALLOC | ELF::SHF_WRITE) ||
@@ -759,19 +795,26 @@ static bool renameObjectImports(StringRef Object,
         continue;
       const auto &Str = Sections[Sym.st_shndx];
       if (Str.sh_type != ELF::SHT_PROGBITS ||
-          Str.sh_flags !=
-              (ELF::SHF_ALLOC | ELF::SHF_MERGE | ELF::SHF_STRINGS) ||
-          Str.sh_entsize != 1 || uint64_t(R.r_addend) >= Str.sh_size)
+          uint64_t(R.r_addend) >= Str.sh_size)
         continue;
       const char *Data = Object.data() + S.sh_offset;
       uint64_t Size = support::endian::read64le(Data + 8);
-      if (!Size || Size >= Str.sh_size - R.r_addend)
+      unsigned Col = support::endian::read32le(Data + 20);
+      if (!Size || support::endian::read64le(Data))
         continue;
-      StringRef Name = Object.substr(Str.sh_offset + R.r_addend, Size + 1);
-      if (Name.back() || support::endian::read64le(Data))
+      if (!Col) {
+        if (Str.sh_flags != ELF::SHF_ALLOC || Str.sh_entsize ||
+            Str.sh_addralign != 1 || R.r_addend || Size != Str.sh_size ||
+            Relocs.contains(Sym.st_shndx) ||
+            !StringRef(Table.data() + Str.sh_name).starts_with(".rodata..Lanon."))
+          continue;
+      } else if (Str.sh_flags !=
+                     (ELF::SHF_ALLOC | ELF::SHF_MERGE | ELF::SHF_STRINGS) ||
+                 Str.sh_entsize != 1 || Size >= Str.sh_size - R.r_addend ||
+                 Object[Str.sh_offset + R.r_addend + Size])
         continue;
-      Position Key{Name.drop_back(), support::endian::read32le(Data + 16),
-                   support::endian::read32le(Data + 20)};
+      StringRef Name = Object.substr(Str.sh_offset + R.r_addend, Size);
+      Position Key{Name, support::endian::read32le(Data + 16), Col};
       auto It = Wanted.find(Key);
       if (It == Wanted.end()) {
         if (Destinations.count(Key))
@@ -782,6 +825,8 @@ static bool renameObjectImports(StringRef Object,
         return false;
       LinePatches.emplace_back(S.sh_offset + 16, It->second->After);
       Owners.try_emplace(I, 0);
+      if (!Col)
+        Getters.try_emplace(I, It->second->Getter);
       It->second = nullptr;
     }
     for (const auto &W : Wanted)
@@ -797,6 +842,8 @@ static bool renameObjectImports(StringRef Object,
         return false;
       DataImports.insert(I);
       Changed.insert(I);
+      if (auto GI = Getters.find(S.st_shndx); GI != Getters.end())
+        GetterSymbols.try_emplace(I, GI->second);
     }
     for (auto [Index, Count] : Owners)
       if (Count != 1)
@@ -904,6 +951,19 @@ static bool renameObjectImports(StringRef Object,
           !(Target.sh_flags & ELF::SHF_EXECINSTR) || Target.sh_size < 4 ||
           R.r_offset > Target.sh_size - 4 || R.r_addend != -4)
         return false;
+      if (auto G = GetterSymbols.find(Id); G != GetterSymbols.end()) {
+        // Only the address returned by this exact private getter may
+        // reference the record. Bind the complete LEA and RET section.
+        if (Referenced.contains(Id) || Target.sh_size != 8 ||
+            GetterSections.lookup(G->second) != Rel.sh_info ||
+            Target.sh_flags != (ELF::SHF_ALLOC | ELF::SHF_EXECINSTR) ||
+            R.r_offset != 3 || Rel.sh_size != sizeof(Relocation) ||
+            StringRef(Table.data() + Target.sh_name) !=
+                (".text." + G->second).str() ||
+            Object.substr(Target.sh_offset, 8) !=
+                StringRef("\x48\x8d\x05\0\0\0\0\xc3", 8))
+          return false;
+      }
       if (DataImports.contains(Id)) {
         // A hidden data address is materialized with a RIP-relative
         // LEA, followed by a four-byte PC32 displacement. Refuse calls,
@@ -1028,8 +1088,8 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
   std::optional<CallContinuation> Split;
   if (!compareLines(BeforeLines, AfterLines, Map, Callers, Split))
     return false;
-  if (Map.empty() && !Renames.empty())
-    return renameObjectImports(Object, Renames, Output, {}, Display);
+  if (Map.empty() && (!Renames.empty() || !Callers.empty()))
+    return renameObjectImports(Object, Renames, Output, Callers, Display);
   auto Rebased = rebaseDwarf4WithContinuation(
       MemoryBufferRef(Object, "cached trait donor"), Map,
       Split ? &*Split : nullptr);

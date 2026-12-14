@@ -48,6 +48,11 @@ class DwarfLineCertificate {
   llvm::DenseSet<const llvm::DILexicalBlock *> CheckedColumns;
   llvm::SmallVector<unsigned, 0> Columns;
   llvm::DebugObjectSourceMap CallerMap;
+  struct Accessor {
+    llvm::StringRef File, Getter;
+    unsigned Line;
+  };
+  llvm::SmallVector<Accessor, 0> Accessors;
   llvm::DenseMap<const Metadata *, unsigned> ProjectedCalls;
   llvm::SmallVector<std::array<unsigned, 5>, 0> Transfers;
   llvm::SmallVector<std::array<unsigned, 4>, 0> Callers;
@@ -317,6 +322,192 @@ public:
     return true;
   }
 
+  // Do not let library call simplification add a user, or an intrinsic
+  // lower into an indirect call. Allow only Rust names and intrinsics
+  // whose effects are restricted to the provided values and memory.
+  static bool ordinaryCall(const llvm::Function &F) {
+    using namespace llvm;
+    if (F.hasAvailableExternallyLinkage() || F.hasPrefixData() ||
+        F.hasPrologueData())
+      return false;
+    switch (F.getIntrinsicID()) {
+    case Intrinsic::not_intrinsic:
+      return F.getName().starts_with("_R");
+    case Intrinsic::assume:
+    case Intrinsic::ctpop:
+    case Intrinsic::cttz:
+    case Intrinsic::ctlz:
+    case Intrinsic::expect:
+    case Intrinsic::lifetime_end:
+    case Intrinsic::lifetime_start:
+    case Intrinsic::memcpy:
+    case Intrinsic::memmove:
+    case Intrinsic::memset:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  // The getter has no direct IR callers. Do not expose its table to a
+  // constructor that could publish a local alias, then devirtualize a
+  // call and fold a load of the line into a second copy. Visit all direct
+  // callees and nested constants, including operands of constant expressions.
+  static bool externalOnly(const llvm::Function &Creator) {
+    using namespace llvm;
+    SmallVector<const Constant *, 32> Work{&Creator};
+    SmallPtrSet<const Constant *, 32> Seen;
+    unsigned Instructions = 0;
+    auto operands = [&](const User &U) {
+      for (const auto &Op : U.operands())
+        if (const auto *C = dyn_cast<Constant>(Op.get())) {
+          if (const auto *F = dyn_cast<Function>(C)) {
+            if (F->hasPrefixData() || F->hasPrologueData())
+              return false;
+          } else {
+            Work.push_back(C);
+          }
+        }
+      return true;
+    };
+    while (!Work.empty()) {
+      const auto *C = Work.pop_back_val();
+      if (!Seen.insert(C).second)
+        continue;
+      if (Seen.size() > 512)
+        return false;
+      if (const auto *F = dyn_cast<Function>(C)) {
+        if (F->getParent() != Creator.getParent() || !ordinaryCall(*F))
+          return false;
+        for (const auto &BB : *F) {
+          for (const auto &I : BB) {
+            if (++Instructions > 1024)
+              return false;
+            if (const auto *CB = dyn_cast<CallBase>(&I)) {
+              if (!CB->getCalledFunction() || CB->hasOperandBundles())
+                return false;
+              Work.push_back(CB->getCalledFunction());
+            }
+            if (!operands(I))
+              return false;
+          }
+        }
+        continue;
+      }
+      if (const auto *G = dyn_cast<GlobalValue>(C)) {
+        const auto *V = dyn_cast<GlobalVariable>(G);
+        if (!V || V->getParent() != Creator.getParent() || !V->isConstant() ||
+            V->hasAvailableExternallyLinkage() || V->isExternallyInitialized())
+          return false;
+      }
+      if (!operands(*C))
+        return false;
+    }
+    return true;
+  }
+
+  // The table is stored via a pointer returned by a direct call in a constructor
+  // with no in-module callers. Require a single assignment through the slot.
+  static bool escapesTable(const llvm::GlobalVariable &G) {
+    using namespace llvm;
+    if (!G.hasOneUse())
+      return false;
+    const auto *Ret = dyn_cast<ReturnInst>(*G.user_begin());
+    if (!Ret || !Ret->getParent() || !Ret->getFunction() ||
+        Ret->getFunction()->getParent() != G.getParent() ||
+        !ohm_location::returnedAddress(G))
+      return false;
+    const auto *Getter = Ret->getFunction();
+    const auto *Table = cast<ConstantStruct>(*Getter->user_begin());
+    const auto *VTable = cast<GlobalVariable>(*Table->user_begin());
+    if (!Getter->hasInternalLinkage() || Getter->hasComdat() ||
+        Getter->hasSection() || !Getter->getName().starts_with("_R") ||
+        !all_of(Getter->getName(),
+                [](char C) { return isAlnum(C) || C == '_'; }) ||
+        G.getParent()->getNamedValue(("\1" + Getter->getName()).str()) ||
+        VTable->getParent() != G.getParent() || !VTable->hasOneUse())
+      return false;
+    const auto *Store = dyn_cast<StoreInst>(*VTable->user_begin());
+    if (!Store || !Store->getParent() || !Store->isSimple() ||
+        Store->getValueOperand() != VTable ||
+        !isa_and_nonnull<ReturnInst>(Store->getParent()->getTerminator()))
+      return false;
+    const auto *Creator = Store->getFunction();
+    if (!Creator || Creator->getParent() != G.getParent() ||
+        !Creator->hasExternalLinkage() || !Creator->use_empty() ||
+        Creator->isUsedByMetadata())
+      return false;
+    auto *Base = Store->getPointerOperand()->stripInBoundsOffsets();
+    auto *Load = dyn_cast<LoadInst>(Base);
+    if (!Load || !Load->getParent() || Load->getFunction() != Creator ||
+        !Load->isSimple() || !isa<AllocaInst>(Load->getPointerOperand()))
+      return false;
+    unsigned Writes = 0;
+    for (auto *U : Load->getPointerOperand()->users()) {
+      auto *I = dyn_cast<Instruction>(U);
+      if (!I || !I->getParent() || I->getFunction() != Creator)
+        return false;
+      if (isa<LoadInst, LifetimeIntrinsic>(U))
+        continue;
+      // A cleanup on a disjoint unwind path can also own the slot.
+      if (auto *Invoke = dyn_cast<InvokeInst>(U);
+          Invoke && Invoke->getCalledFunction() &&
+          Invoke->getNormalDest() && Invoke->getUnwindDest() &&
+          isa_and_nonnull<ResumeInst>(Invoke->getNormalDest()->getTerminator()) &&
+          isa_and_nonnull<UnreachableInst>(
+              Invoke->getUnwindDest()->getTerminator()))
+        continue;
+      auto *W = dyn_cast<StoreInst>(U);
+      if (!W || W->getPointerOperand() != Load->getPointerOperand())
+        return false;
+      auto *Object = dyn_cast<CallBase>(W->getValueOperand());
+      if (!Object || !Object->getParent() || Object->getFunction() != Creator ||
+          !Object->getCalledFunction() || Object->hasOperandBundles() ||
+          !all_of(Object->args(),
+                  [](const Use &Arg) { return isa<ConstantInt>(Arg.get()); }) ||
+          ++Writes != 1)
+        return false;
+    }
+    return Writes == 1 && externalOnly(*Creator);
+  }
+
+  // A source accessor may return a non-NUL filename and a line without
+  // a column. The filename need not appear in this unit's DWARF. Keep
+  // the complete tuple except the line, including its undef padding.
+  llvm::DebugObjectSourceMap *prepareAccessors(
+      const llvm::Module &M,
+      llvm::function_ref<llvm::StringRef(const llvm::GlobalObject &)> Name) {
+    using namespace llvm;
+    if (M.getTargetTriple().getArch() != Triple::x86_64 ||
+        !M.getTargetTriple().isOSLinux() ||
+        M.getDataLayout().getPointerSizeInBits() != 64)
+      return nullptr;
+    for (const auto &G : M.globals())
+      if (G.isDeclaration() && Name(G) != G.getName())
+        return nullptr;
+    for (auto [Index, G] : enumerate(M.globals())) {
+      if (!G.hasOneUse() || !isa<ReturnInst>(*G.user_begin()))
+        continue;
+      auto R = ohm_location::readRecord(G);
+      if (!R || R->HasColumn || R->File->getParent() != &M ||
+          !G.getInitializer()->hasOneUse() ||
+          G.getInitializer()->isUsedByMetadata() || !escapesTable(G))
+        continue;
+      StringRef Getter =
+          cast<ReturnInst>(*G.user_begin())->getFunction()->getName();
+      std::string Tail = R->Tail->getAsString().str();
+      unsigned Line = support::endian::read32le(Tail.data() + 8);
+      if (!Line)
+        continue;
+      support::endian::write32le(Tail.data() + 8, 0);
+      CallerMap.CallerTails.try_emplace(R->Tail, std::move(Tail));
+      CallerMap.CallerInitializers.insert(G.getInitializer());
+      appendRecord(0, 3, {unsigned(Index)});
+      Accessors.push_back({R->Path, Getter, Line});
+    }
+    return Accessors.empty() ? nullptr : &CallerMap;
+  }
+
   // For a direct call with a hidden data argument and an aggregate
   // result, moving the expression to a continuation line may move both
   // the call and the following read. Keep their identities and relative
@@ -582,6 +773,8 @@ public:
                                   : "ohm-line-record-certificate-columns-v2";
     if (Helper)
       Version = "ohm-line-record-certificate-helper-v1";
+    if (!Accessors.empty())
+      Version = "ohm-line-record-certificate-accessors-v1";
     Hash.update(llvm::arrayRefFromStringRef(Version));
     auto HashField = [&](llvm::ArrayRef<uint8_t> Bytes) {
       uint64_t Size = Bytes.size();
@@ -632,7 +825,17 @@ public:
       Word(F);
       Word(N);
     }
-    if (!Transfers.empty() || !Columns.empty()) {
+    if (!Accessors.empty()) {
+      if (!Transfers.empty() || !Columns.empty() || !Callers.empty())
+        return false;
+      Word(UINT32_MAX);
+      Word(Accessors.size());
+      for (auto [File, Getter, Line] : Accessors) {
+        if (!String(File) || !String(Getter))
+          return false;
+        Word(Line);
+      }
+    } else if (!Transfers.empty() || !Columns.empty()) {
       Word(Transfers.size());
       for (auto Transfer : Transfers)
         for (auto V : Transfer)
