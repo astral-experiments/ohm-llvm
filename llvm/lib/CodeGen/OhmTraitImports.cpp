@@ -174,6 +174,20 @@ bool compareLines(StringRef Previous, StringRef Current, ohm::SourceMap &Map,
         return false;
       Callers.push_back({Path.str(), A, B, Col, bool(Dead)});
     }
+    if (!Old.Bytes.empty()) {
+      if (!pair(Count) || !Count || Count > Old.Bytes.size() / 4)
+        return false;
+      // A change in eligibility does not itself change the column. Changing
+      // a column still requires global uniqueness in both input modules.
+      constexpr unsigned Unique = 1u << 16;
+      for (unsigned I = 0; I != Count; ++I) {
+        unsigned A, B;
+        if (!Old.word(A) || !New.word(B) || A >= 2 * Unique ||
+            B >= 2 * Unique || !uint16_t(A) || !uint16_t(B) ||
+            (uint16_t(A) != uint16_t(B) && !(A & B & Unique)))
+          return false;
+      }
+    }
     if (!Old.Bytes.empty() || !New.Bytes.empty())
       return false;
     if (Split) {
@@ -818,6 +832,8 @@ bool ohm::rebindTraitImports(StringRef Object, StringRef Old, StringRef Current,
   std::optional<CallContinuation> Split;
   if (!compareLines(BeforeLines, AfterLines, Map, Callers, Split))
     return false;
+  if (Map.empty() && !Renames.empty())
+    return renameObjectImports(Object, Renames, Output);
   auto Rebased = rebaseDwarf4WithContinuation(
       MemoryBufferRef(Object, "cached trait donor"), Map,
       Split ? &*Split : nullptr);
