@@ -22,9 +22,9 @@ class CodeGenTargetMachineImpl;
 class raw_svector_ostream;
 namespace ohm {
 #if defined(__linux__) && defined(__x86_64__)
-/// Stabilize disambiguators on small local Rust impl methods before computing
+/// Stabilize Rust declarations and small local impl methods before computing
 /// the keys for ordinary incremental line-table objects.
-void prepareLocalImplMethods(Module &M);
+void prepareLineTableObject(Module &M);
 
 /// Mask matching Cargo workspace artifact hashes in a validated no-debug
 /// command. An empty result means the command must be used verbatim.

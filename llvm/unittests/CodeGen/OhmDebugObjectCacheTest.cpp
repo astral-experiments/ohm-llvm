@@ -10,6 +10,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Bitcode/DwarfLineCertificate.h"
 #include "llvm/Bitcode/OhmDebugObjectSignature.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
@@ -235,12 +236,77 @@ std::unique_ptr<Module> createComparisons(
 
 } // namespace
 
+TEST(OhmDebugObjectCache, ConstantTagSurvivesEnumGrowth) {
+  LLVMContext C, D;
+  auto A = createComparisons(C, {{Stable, 2}});
+  auto B = createComparisons(D, {{Stable, 2}});
+  auto AddCall = [](Module &M, unsigned Upper) {
+    LLVMContext &C = M.getContext();
+    auto *Ty = FunctionType::get(Type::getVoidTy(C), Type::getInt8Ty(C), false);
+    auto *F = Function::Create(Ty, GlobalValue::ExternalLinkage, "_Rtag", M);
+    auto Range = Attribute::get(C, Attribute::Range,
+                                ConstantRange(APInt(8, 0), APInt(8, Upper)));
+    F->addParamAttr(0, Range);
+    auto *Caller = M.getFunction(Stable);
+    IRBuilder<> Builder(Caller->getEntryBlock().getTerminator());
+    Builder.CreateCall(F, {Builder.getInt8(17)});
+    ohm::prepareLineTableObject(M);
+  };
+  AddCall(*A, 51);
+  AddCall(*B, 52);
+  SmallString<0> Old, New;
+  raw_svector_ostream Before(Old), After(New);
+  ASSERT_TRUE(writeClosedDwarfLineCertificateV1(*A, Before));
+  ASSERT_TRUE(writeClosedDwarfLineCertificateV1(*B, After));
+  EXPECT_EQ(Old, New);
+}
+
+TEST(OhmDebugObjectCache, DropsOnlyRedundantDeclarationRanges) {
+  LLVMContext C;
+  Module M("demo", C);
+  Type *I8 = Type::getInt8Ty(C);
+  auto *Ty = FunctionType::get(I8, {I8, I8}, false);
+  auto *F = Function::Create(Ty, GlobalValue::ExternalLinkage, "_Rcallee", M);
+  auto *Caller =
+      Function::Create(Ty, GlobalValue::ExternalLinkage, "_Rcaller", M);
+  auto Range = Attribute::get(C, Attribute::Range,
+                              ConstantRange(APInt(8, 0), APInt(8, 42)));
+  F->addParamAttr(0, Range);
+  F->addParamAttr(0, Attribute::NoUndef);
+  F->addParamAttr(1, Range);
+  F->addRetAttr(Range);
+  Caller->addParamAttr(0, Range);
+  IRBuilder<> B(BasicBlock::Create(C, "entry", Caller));
+  B.CreateCall(F, {B.getInt8(0), B.getInt8(1)});
+  auto *Call = B.CreateCall(F, {B.getInt8(42), Caller->getArg(1)});
+  B.CreateRet(Call);
+
+  // The second call is outside the half-open range.
+  ohm::prepareLineTableObject(M);
+  EXPECT_TRUE(F->hasParamAttribute(0, Attribute::Range));
+  Call->setArgOperand(0, B.getInt8(41));
+  Call->addParamAttr(0, Range);
+  // If the address escapes there can also be indirect callers.
+  auto *Export = new GlobalVariable(M, F->getType(), true,
+                                    GlobalValue::ExternalLinkage, F, "export");
+  ohm::prepareLineTableObject(M);
+  EXPECT_TRUE(F->hasParamAttribute(0, Attribute::Range));
+  Export->eraseFromParent();
+  ohm::prepareLineTableObject(M);
+  EXPECT_FALSE(F->hasParamAttribute(0, Attribute::Range));
+  EXPECT_TRUE(F->hasParamAttribute(0, Attribute::NoUndef));
+  EXPECT_TRUE(F->hasParamAttribute(1, Attribute::Range));
+  EXPECT_TRUE(F->hasRetAttribute(Attribute::Range));
+  EXPECT_TRUE(Caller->hasParamAttribute(0, Attribute::Range));
+  EXPECT_TRUE(Call->getAttributes().hasParamAttr(0, Attribute::Range));
+}
+
 TEST(OhmLocalTraitComparisons, GivesRenumberedMethodsTheSameLineCertificate) {
   LLVMContext C, D;
   auto A = createComparisons(C, {{Prior, 19}, {Other, 5}});
   auto B = createComparisons(D, {{Other, 5}, {Edited, 17}});
   for (auto *M : {A.get(), B.get()}) {
-    ohm::prepareLocalImplMethods(*M);
+    ohm::prepareLineTableObject(*M);
     auto *F = M->getFunction(Stable);
     ASSERT_TRUE(F);
     EXPECT_EQ(Stable, F->getSubprogram()->getLinkageName());
@@ -258,7 +324,7 @@ TEST(OhmLocalTraitComparisons, GivesRenumberedMethodsTheSameLineCertificate) {
 TEST(OhmLocalTraitComparisons, KeepsBothCollidingMethods) {
   LLVMContext C;
   auto M = createComparisons(C, {{Prior, 19}, {Edited, 17}});
-  ohm::prepareLocalImplMethods(*M);
+  ohm::prepareLineTableObject(*M);
   EXPECT_TRUE(M->getFunction(Prior));
   EXPECT_TRUE(M->getFunction(Edited));
   EXPECT_FALSE(M->getNamedValue(Stable));
@@ -274,7 +340,7 @@ TEST(OhmAnonymousImplMethods, MethodInRenumberedConstantHasSameCertificate) {
   auto prepare = [](LLVMContext &C, StringRef Name) {
     auto M = createComparisons(C, {{Name, 4}}, DICompileUnit::LineTablesOnly,
                                /*Anonymous=*/true);
-    ohm::prepareLocalImplMethods(*M);
+    ohm::prepareLineTableObject(*M);
     return M;
   };
   LLVMContext C, D;
@@ -303,7 +369,7 @@ TEST(OhmAnonymousImplMethods, HandlesGenericMethodInNestedModule) {
   LLVMContext C;
   auto M = createComparisons(C, {{Before, 4}}, DICompileUnit::LineTablesOnly,
                              /*Anonymous=*/true);
-  ohm::prepareLocalImplMethods(*M);
+  ohm::prepareLineTableObject(*M);
   EXPECT_TRUE(M->getFunction(After));
 }
 
@@ -316,13 +382,13 @@ TEST(OhmAnonymousImplMethods, ChecksConstantPathAndScope) {
     LLVMContext C;
     auto M = createComparisons(C, {{Name, 4}}, DICompileUnit::LineTablesOnly,
                                /*Anonymous=*/true);
-    ohm::prepareLocalImplMethods(*M);
+    ohm::prepareLineTableObject(*M);
     EXPECT_TRUE(M->getFunction(Name));
   }
   constexpr StringLiteral Name = "_RNvMs2_NvC4demosj_1__NtB5_5Token4bits";
   LLVMContext C;
   auto M = createComparisons(C, {{Name, 4}});
-  ohm::prepareLocalImplMethods(*M);
+  ohm::prepareLineTableObject(*M);
   EXPECT_TRUE(M->getFunction(Name));
 }
 
@@ -332,7 +398,7 @@ TEST(OhmAnonymousImplMethods, KeepsBothMethodsWhenNamesWouldCollide) {
   LLVMContext C;
   auto M = createComparisons(C, {{A, 4}, {B, 4}}, DICompileUnit::LineTablesOnly,
                              /*Anonymous=*/true);
-  ohm::prepareLocalImplMethods(*M);
+  ohm::prepareLineTableObject(*M);
   EXPECT_TRUE(M->getFunction(A));
   EXPECT_TRUE(M->getFunction(B));
 }
@@ -342,7 +408,7 @@ TEST(OhmLocalTraitComparisons, RespectsExistingSymbol) {
     LLVMContext C;
     auto M = createComparisons(C, {{Prior, 19}});
     auto *G = M->getOrInsertGlobal(Name, Type::getInt8Ty(C));
-    ohm::prepareLocalImplMethods(*M);
+    ohm::prepareLineTableObject(*M);
     EXPECT_TRUE(M->getFunction(Prior));
     EXPECT_EQ(G, M->getNamedGlobal(Name));
   }
@@ -365,7 +431,7 @@ TEST(OhmLocalTraitComparisons, KeepsMethodReferencedByAssemblerName) {
     B.CreateRet(
         B.CreateCall(ByAsmName, {Caller->getArg(0), Caller->getArg(1)}));
 
-    ohm::prepareLocalImplMethods(*M);
+    ohm::prepareLineTableObject(*M);
 
     EXPECT_EQ(Method, M->getFunction(Prior));
     EXPECT_FALSE(M->getNamedValue(Stable));
@@ -384,7 +450,7 @@ TEST(OhmLocalTraitComparisons, AvoidsSectionAndComdatNames) {
       else
         G->setSection(Name);
 
-      ohm::prepareLocalImplMethods(*M);
+      ohm::prepareLineTableObject(*M);
 
       EXPECT_TRUE(M->getFunction(Prior));
       EXPECT_FALSE(M->getNamedValue(Stable));
@@ -397,7 +463,7 @@ TEST(OhmLocalTraitComparisons, RequiresMatchingNamespaceAndLineTables) {
   auto Namespace = createComparisons(C, {{Prior, 17}});
   auto Full = createComparisons(D, {{Prior, 19}}, DICompileUnit::FullDebug);
   for (auto *M : {Namespace.get(), Full.get()}) {
-    ohm::prepareLocalImplMethods(*M);
+    ohm::prepareLineTableObject(*M);
     EXPECT_TRUE(M->getFunction(Prior));
   }
 }
@@ -406,7 +472,7 @@ TEST(OhmLocalTraitComparisons, PreservesPrivateAssemblyPrefix) {
   LLVMContext C;
   auto M = createComparisons(C, {{Prior, 19}});
   M->getFunction(Prior)->setLinkage(GlobalValue::PrivateLinkage);
-  ohm::prepareLocalImplMethods(*M);
+  ohm::prepareLineTableObject(*M);
   EXPECT_TRUE(M->getFunction(Prior));
 }
 
@@ -416,7 +482,7 @@ TEST(OhmLocalTraitComparisons, PreservesPublicAndAddressTakenMethods) {
   M->getFunction(Prior)->setLinkage(GlobalValue::ExternalLinkage);
   auto *F = M->getFunction(Other);
   new GlobalVariable(*M, F->getType(), true, GlobalValue::ExternalLinkage, F);
-  ohm::prepareLocalImplMethods(*M);
+  ohm::prepareLineTableObject(*M);
   EXPECT_TRUE(M->getFunction(Prior));
   EXPECT_TRUE(M->getFunction(Other));
 }
@@ -427,7 +493,7 @@ TEST(OhmLocalTraitComparisons, RequiresSimpleLoadsAndEquality) {
   cast<LoadInst>(M->getFunction(Prior)->front().front()).setVolatile(true);
   auto *I = M->getFunction(Other)->front().getTerminator()->getPrevNode();
   cast<ICmpInst>(I)->setPredicate(CmpInst::ICMP_ULT);
-  ohm::prepareLocalImplMethods(*M);
+  ohm::prepareLineTableObject(*M);
   EXPECT_TRUE(M->getFunction(Prior));
   EXPECT_TRUE(M->getFunction(Other));
 }
@@ -444,7 +510,7 @@ TEST(OhmLocalTraitComparisons, PreservesSymbolsVisibleToAssembly) {
   B.CreateCall(InlineAsm::get(Ty, Assembly, "", true));
   B.CreateRetVoid();
   for (auto *M : {Global.get(), Local.get()}) {
-    ohm::prepareLocalImplMethods(*M);
+    ohm::prepareLineTableObject(*M);
     EXPECT_TRUE(M->getFunction(Prior));
   }
 }

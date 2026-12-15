@@ -21,6 +21,7 @@
 #include "llvm/CodeGen/OhmEarlyObjectCache.h"
 #include "llvm/CodeGen/OhmLineCertificate.h"
 #include "llvm/DebugInfo/DWARF/OhmRuntimeLocations.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DiagnosticObservation.h"
@@ -330,7 +331,7 @@ bool contains(ArrayRef<StringRef> Choices, StringRef Value) {
 struct Invocation {
   std::string Root, Entries, Blobs, Cwd, Remap, Namespace;
   bool WithoutDebug = false;
-  bool PrepareLocalMethods = false;
+  bool PrepareLineTableObject = false;
   bool TestHarness = false;
   std::optional<ohm::DebugObjectImageGeneration> Generation;
   bool imagesUnchanged() const {
@@ -475,7 +476,7 @@ struct Invocation {
       return;
     // Preparing the IR is independent of whether we can cache the resulting
     // object. Lint selection is immaterial until we might skip diagnostics.
-    PrepareLocalMethods = !WithoutDebug;
+    PrepareLineTableObject = !WithoutDebug;
     if (ForceWarn || (FrontendLint && !ForLineObjects && !WithoutDebug))
       return;
     // An ELF extension can change target passes without changing rustc, its
@@ -1393,7 +1394,36 @@ static std::optional<std::string> localImplMethodName(Function &F) {
   return Result;
 }
 
-void llvm::ohm::prepareLocalImplMethods(Module &M) {
+// Adding a Rust enum variant can change the range on a declaration even
+// when every caller in this module passes an unchanged constant. Drop the
+// redundant attribute on the live IR before both hashing and optimization.
+// The definition in the other unit still gets the exact range.
+static void dropConstantArgumentRanges(Function &F) {
+  AttributeList Attrs = F.getAttributes();
+  if (!Attrs.hasAttrSomewhere(Attribute::Range) ||
+      !F.getName().starts_with("_R") || F.use_empty())
+    return;
+
+  for (unsigned I = 0, E = F.arg_size(); I != E; ++I) {
+    Attribute A = Attrs.getParamAttr(I, Attribute::Range);
+    if (!A.isValid())
+      continue;
+    const ConstantRange &R = A.getValueAsConstantRange();
+    if (llvm::all_of(F.uses(), [&](const Use &U) {
+          auto *CB = dyn_cast<CallBase>(U.getUser());
+          if (!CB || !CB->isCallee(&U) ||
+              CB->getFunctionType() != F.getFunctionType())
+            return false;
+          auto *C = dyn_cast<ConstantInt>(CB->getArgOperand(I));
+          return C && R.contains(C->getValue());
+        }))
+      Attrs = Attrs.removeParamAttribute(F.getContext(), I, Attribute::Range);
+  }
+  if (Attrs != F.getAttributes())
+    F.setAttributes(Attrs);
+}
+
+void llvm::ohm::prepareLineTableObject(Module &M) {
   if (M.getModuleFlag("ProfileSummary"))
     return;
   struct Method {
@@ -1401,9 +1431,12 @@ void llvm::ohm::prepareLocalImplMethods(Module &M) {
     Function *F;
   };
   SmallVector<Method, 4> Methods;
-  for (Function &F : M)
-    if (auto Name = localImplMethodName(F))
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      dropConstantArgumentRanges(F);
+    else if (auto Name = localImplMethodName(F))
       Methods.push_back({std::move(*Name), &F});
+  }
   if (Methods.empty() || !canIntroduceRustSymbols(M))
     return;
 
@@ -1449,8 +1482,8 @@ extern "C" int ohm_early_object_begin_v1(LLVMModuleRef Ref,
     return 0;
   // Rust probes this cache before the line-table cache on regular
   // incremental units. Prepare the module before taking either key.
-  if (M.getNamedMetadata("llvm.dbg.cu") && invocation().PrepareLocalMethods)
-    ohm::prepareLocalImplMethods(M);
+  if (M.getNamedMetadata("llvm.dbg.cu") && invocation().PrepareLineTableObject)
+    ohm::prepareLineTableObject(M);
   const bool WithoutDebug = !M.getNamedMetadata("llvm.dbg.cu");
   const bool Large = ohm::isLargeDebugObjectInput(M, true);
   const bool Leaf = !WithoutDebug && ohm_leaf::candidate(M);
