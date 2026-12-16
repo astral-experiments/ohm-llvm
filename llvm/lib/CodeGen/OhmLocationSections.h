@@ -13,13 +13,16 @@
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/Format.h"
+#include <cstring>
+#include <iterator>
 
 namespace llvm::ohm {
 // Isolate the data that changes when source lines move.
 // Keep the addresses in IR but define the records in the assembler: neither
 // the optimizer nor instruction selection can bake a donor line into code.
-// On both a miss and a hit every byte but the fixed-width line words is
-// determined by the closed input and the keyed file bytes and column numbers.
+// With generated short and long descriptions a single edit often changes
+// the two strings, their lengths, and subsequent caller lines. Move those
+// pairs into fixed-size read-only sections alongside the location records.
 class LocationSections {
   static constexpr StringLiteral Prefix = ".data.rel.ro.ohm.loc.";
   SmallVector<uint32_t, 0> Lines;
@@ -41,6 +44,114 @@ class LocationSections {
     });
   }
 
+  static constexpr unsigned ShortCap = 128, LongCap = 512;
+  static constexpr StringLiteral HelpPrefix = ".rodata.ohm.loc.help.";
+  // Exactly the bytes to install on a hit: length, text and zero padding.
+  SmallVector<std::string, 0> Help;
+
+  static StringRef literal(const GlobalVariable &G, unsigned Limit) {
+    if (!G.hasInitializer())
+      return {};
+    auto *Data = dyn_cast<ConstantDataArray>(G.getInitializer());
+    if (!Data || Data->getNumElements() > Limit || !Data->isString())
+      return {};
+    return Data->getAsString();
+  }
+
+  static bool directText(GlobalVariable &G, unsigned Size) {
+    if (!ohm_location::immutable(G) || !plain(G) || G.getAlign() != Align(1) ||
+        G.use_empty())
+      return false;
+    for (Use &U : G.uses()) {
+      const Function *F;
+      unsigned I;
+      if (!ohm_location::passedToCallee(U, F, I))
+        return false;
+      auto *C = cast<CallBase>(U.getUser());
+      if (C->getFunctionType() != F->getFunctionType() ||
+          I + 2 != C->arg_size())
+        return false;
+      auto *Len = dyn_cast<ConstantInt>(C->getArgOperand(I + 1));
+      if (!Len || !Len->getType()->isIntegerTy(64) || !Len->equalsInt(Size))
+        return false;
+      for (auto Attrs : {C->getAttributes().getParamAttrs(I + 1),
+                         F->getAttributes().getParamAttrs(I + 1)})
+        for (auto A : Attrs)
+          if (A.isStringAttribute() || A.getKindAsEnum() != Attribute::NoUndef)
+            return false;
+    }
+    return true;
+  }
+
+  // A short summary followed by the same text with additional paragraphs
+  // is a good predictor of generated help text. This is a profitability
+  // heuristic only. The actual operands at every call are checked above.
+  static void summaries(Module &M, SmallVectorImpl<GlobalVariable *> &Pairs) {
+    for (auto I = M.global_begin(), E = M.global_end(); I != E; ++I) {
+      auto Short = literal(*I, ShortCap);
+      if (Short.empty())
+        continue;
+      auto J = std::next(I);
+      if (J == E)
+        break;
+      auto Long = literal(*J, LongCap);
+      unsigned LongSize = Long.size();
+      if (!Long.consume_front(Short))
+        continue;
+      Long.consume_front(".");
+      if (!Long.starts_with("\n\n") || !directText(*I, Short.size()) ||
+          !directText(*J, LongSize))
+        continue;
+      Pairs.push_back(&*I);
+      Pairs.push_back(&*J);
+      if (Pairs.size() >= 32)
+        break;
+      ++I;
+    }
+  }
+
+  // Expose two symbols but keep the length and bytes in one section.
+  // The capacity is private to the assembler: inlining the callee must
+  // not let llvm.objectsize count the padding as part of the original
+  // string. An external zero-length array gives no size guarantee.
+  void putSummary(Module &M, GlobalVariable &G, raw_ostream &OS) {
+    unsigned I = Help.size(), Cap = I % 2 ? LongCap : ShortCap;
+    StringRef Text = literal(G, Cap);
+    auto &CellBytes = Help.emplace_back(8 + Cap, char(0));
+    support::endian::write64le(CellBytes.data(), Text.size());
+    memcpy(CellBytes.data() + 8, Text.data(), Text.size());
+    auto Name = ".Lohm.loc.help." + utostr(I);
+    auto DataName = Name + ".data";
+    OS << ".pushsection " << HelpPrefix << I << ",\"a\",@progbits\n.p2align 3\n"
+       << Name << ":\n.quad " << Text.size() << "\n"
+       << DataName << ":\n.byte ";
+    interleaveComma(Text, OS, [&](unsigned char C) { OS << unsigned(C); });
+    if (Text.size() != Cap)
+      OS << "\n.zero " << (Cap - Text.size());
+    OS << "\n.popsection\n";
+    auto &Ctx = M.getContext();
+    auto Declare = [&](Type *Ty, StringRef Symbol, Align Alignment) {
+      auto *GV = new GlobalVariable(M, Ty, true, GlobalValue::ExternalLinkage,
+                                    nullptr, Symbol, nullptr,
+                                    GlobalVariable::NotThreadLocal, 0);
+      GV->setDSOLocal(true);
+      GV->setAlignment(Alignment);
+      return GV;
+    };
+    auto *I64 = Type::getInt64Ty(Ctx);
+    auto *Length = Declare(I64, Name, Align(8));
+    auto *Bytes = ArrayType::get(Type::getInt8Ty(Ctx), 0);
+    auto *Data = Declare(Bytes, DataName, Align(1));
+    for (Use &U : G.uses()) {
+      auto *C = cast<CallBase>(U.getUser());
+      auto *N =
+          new LoadInst(I64, Length, "", false, Align(8), C->getIterator());
+      C->setArgOperand(C->getArgOperandNo(&U) + 1, N);
+    }
+    G.replaceAllUsesWith(Data);
+    G.eraseFromParent();
+  }
+
   std::string Assembly;
 
 public:
@@ -51,10 +162,17 @@ public:
   void prepare(Module &M, CodeModel::Model Model,
                function_ref<void(StringRef)> ExtendKey, bool HasBarrier) {
     const Triple &T = M.getTargetTriple();
-    if (M.size() < 512 || T.getArch() != Triple::x86_64 || !T.isOSLinux() ||
+    if (T.getArch() != Triple::x86_64 || !T.isOSLinux() ||
         M.global_size() < 5 || !T.isOSBinFormatELF() ||
         Model != CodeModel::Small || M.getDataLayout().getPointerSize() != 8 ||
         !M.getDataLayout().isLittleEndian())
+      return;
+
+    SmallVector<GlobalVariable *, 0> Pairs;
+    // Reserve this scan for units with substantial global data.
+    if (M.global_size() >= 128 && M.getDataLayout().getIndexSize(0) == 8)
+      summaries(M, Pairs);
+    if (M.size() < 512 && Pairs.empty())
       return;
 
     // Moving even one call in a second file otherwise defeats a match for
@@ -107,6 +225,10 @@ public:
     for (auto &C : M.getComdatSymbolTable())
       if (C.first().contains("ohm.loc."))
         return;
+    if (!Pairs.empty()) {
+      ExtendKey("ohm-help-pairs-v1");
+      ExtendKey(utostr(Pairs.size()));
+    }
     ExtendKey("ohm-location-sections-v3");
     ExtendKey(utostr(Files.size()));
     raw_string_ostream S(Assembly);
@@ -157,6 +279,8 @@ public:
       ExtendKey(utostr(Group.size()));
       ExtendKey(Columns);
     }
+    for (auto *G : Pairs)
+      putSummary(M, *G, S);
   }
 
   // Only called on authenticated cache bytes, after normal DWARF and
@@ -170,36 +294,46 @@ public:
     }
     if (!isa<object::ELF64LEObjectFile>(**Obj))
       return false;
-    SmallVector<size_t> Offsets(Lines.size(), 0);
+    SmallVector<size_t> Offsets(Lines.size() + Help.size(), 0);
     for (const auto &Sec : (*Obj)->sections()) {
       auto Name = Sec.getName();
       if (!Name) {
         consumeError(Name.takeError());
         return false;
       }
-      if (!Name->consume_front(Prefix))
+      bool IsHelp = !Help.empty() && Name->consume_front(HelpPrefix);
+      if (!IsHelp && !Name->consume_front(Prefix))
         continue;
       unsigned Index;
-      if (Name->getAsInteger(10, Index) || Index >= Lines.size() ||
-          Offsets[Index])
+      if (Name->getAsInteger(10, Index) ||
+          Index >= (IsHelp ? Help.size() : Lines.size()))
         return false;
       auto Data = Sec.getContents();
       if (!Data) {
         consumeError(Data.takeError());
         return false;
       }
-      if (Data->size() != 24)
+      size_t Len = IsHelp ? Help[Index].size() : 24;
+      if (IsHelp)
+        Index += Lines.size();
+      if (Offsets[Index] || Data->size() != Len)
         return false;
       uint64_t Start = object::ELFSectionRef(Sec).getOffset();
-      if (Start > Object.size() || Object.size() - Start < 24 ||
+      if (Start > Object.size() || Object.size() - Start < Len ||
           Data->data() != Object.data() + Start)
         return false;
-      Offsets[Index] = Start + 16;
+      Offsets[Index] = Start;
     }
     for (auto [Offset, Line] : zip(Offsets, Lines)) {
-      if (!Offset || Offset > Object.size() - 4)
+      if (!Offset || Offset > Object.size() - 24)
         return false;
-      support::endian::write32le(Object.data() + Offset, Line);
+      support::endian::write32le(Object.data() + Offset + 16, Line);
+    }
+    for (unsigned I = 0; I < Help.size(); ++I) {
+      size_t Start = Offsets[Lines.size() + I];
+      if (!Start)
+        return false;
+      memcpy(Object.data() + Start, Help[I].data(), Help[I].size());
     }
     return true;
   }

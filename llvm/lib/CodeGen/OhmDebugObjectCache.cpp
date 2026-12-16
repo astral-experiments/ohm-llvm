@@ -863,9 +863,9 @@ bool tryTraitObject(Module &M, TargetMachine &TM, const Invocation &I,
   if (HasBarrier || !Leaf)
     Locations.prepare(M, TM.getCodeModel(),
                       [&](StringRef Field) { frame(H, Field); }, HasBarrier);
-  // The signature writer rejects module assembly. Only the fixed-width line
-  // numbers are omitted from the key. Install definitions on every miss,
-  // including a declined signature.
+  // The signature writer rejects module assembly. On a hit we rewrite
+  // caller lines and complete description records. Install definitions
+  // on every miss, including a declined signature.
   auto Define = scope_exit([&] {
     if (!Locations.definitions().empty())
       M.appendModuleInlineAsm(Locations.definitions());
