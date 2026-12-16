@@ -27,6 +27,7 @@
 #include "llvm/IR/DiagnosticObservation.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/OhmCallerLocation.h"
 #include "llvm/IR/OhmOptimizerState.h"
 #include "llvm/IR/RustSymbolChecks.h"
 #include "llvm/Support/BLAKE3.h"
@@ -1423,6 +1424,60 @@ static void dropConstantArgumentRanges(Function &F) {
     F.setAttributes(Attrs);
 }
 
+// Rust monomorphizes the same dependency code into many incremental units.
+// Identical caller records then contribute one dynamic relocation per unit.
+// Share those constants across units. Each use already has a definition in
+// its own object; section GC can now discard copies even without COMDATs.
+//
+// Only the ordinary non-LTO ELF path below calls this. Run before either
+// cache key and before optimization. The new definitions (unlike private
+// caller records) cannot be projected by a line-moving cache. Each key sees
+// the very same contents, name, and linkage as a compiler on a miss.
+static void coalesceRustLocations(Module &M, const TargetMachine &TM) {
+  if (TM.getCodeModel() != CodeModel::Small ||
+      TM.getRelocationModel() != Reloc::PIC_ || M.getModuleFlag("ProfileSummary") ||
+      M.getDataLayout().getPointerSize() != 8 ||
+      !M.getDataLayout().isLittleEndian())
+    return;
+  auto plain = [](const GlobalVariable &G) {
+    return !G.hasAttributes() && !G.hasPartition() && !G.getCodeModel() &&
+           !G.hasImplicitSection() && !G.hasSanitizerMetadata();
+  };
+  // A profitability filter, not a trust or filesystem assumption.
+  auto dependency = [](StringRef Path) {
+    return Path.starts_with("/") && Path.ends_with(".rs") &&
+           (Path.contains("/registry/src/") ||
+            (Path.starts_with("/rustc/") &&
+             Path.substr(47).starts_with("/library/") &&
+             llvm::all_of(Path.substr(7, 40), isHexDigit)));
+  };
+  bool CheckedNames = false;
+  for (GlobalVariable &G : M.globals()) {
+    auto R = ohm_location::readRecord(G);
+    if (!R || !R->HasColumn || !dependency(R->Path) || !plain(G) ||
+        !plain(*R->File) || R->File->getAlign() != Align(1) || G.use_empty() ||
+        !llvm::all_of(G.users(), [](const User *U) { return isa<Instruction>(U); }))
+      continue;
+    if (!CheckedNames && !canIntroduceRustSymbols(M))
+      return;
+    CheckedNames = true;
+    // Both globals are private, constant and global unnamed_addr. Bind the
+    // exact filename bytes including NUL, followed by the fixed 16-byte tail
+    // (length, line, column) of this packed, 8-byte aligned record. Use a
+    // compiler-reserved namespace containing a non-identifier character.
+    BLAKE3 Hash;
+    Hash.update(cast<ConstantDataArray>(R->File->getInitializer())->getAsString());
+    Hash.update(R->Tail->getAsString());
+    std::string Name = "__rustc_ohm_loc_v3." + toHex(Hash.final());
+    if (M.getNamedValue(Name))
+      continue;
+    G.setName(Name);
+    G.setLinkage(GlobalValue::LinkOnceODRLinkage);
+    G.setVisibility(GlobalValue::HiddenVisibility);
+    G.setDSOLocal(true);
+  }
+}
+
 void llvm::ohm::prepareLineTableObject(Module &M) {
   if (M.getModuleFlag("ProfileSummary"))
     return;
@@ -1482,8 +1537,10 @@ extern "C" int ohm_early_object_begin_v1(LLVMModuleRef Ref,
     return 0;
   // Rust probes this cache before the line-table cache on regular
   // incremental units. Prepare the module before taking either key.
-  if (M.getNamedMetadata("llvm.dbg.cu") && invocation().PrepareLineTableObject)
+  if (M.getNamedMetadata("llvm.dbg.cu") && invocation().PrepareLineTableObject) {
     ohm::prepareLineTableObject(M);
+    coalesceRustLocations(M, *reinterpret_cast<TargetMachine *>(TM));
+  }
   const bool WithoutDebug = !M.getNamedMetadata("llvm.dbg.cu");
   const bool Large = ohm::isLargeDebugObjectInput(M, true);
   const bool Leaf = !WithoutDebug && ohm_leaf::candidate(M);
