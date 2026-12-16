@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "../../lib/CodeGen/OhmDebugObjectCache.h"
 #include "../../lib/CodeGen/OhmTraitImports.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/LLVMContext.h"
@@ -83,6 +84,38 @@ static bool signature(StringRef IR, Bytes &Input) {
   auto M = read(C, IR);
   Bytes Names;
   return M && ohm::writeTraitImportSignature(*M, Input, Names);
+}
+
+TEST(OhmTraitImports, TraitReceiverDependsOnStrideNotFieldTypes) {
+  auto key = [](StringRef Last, StringRef Flags, Bytes &Input) {
+    auto IR = (Twine(withLines(Name, 10, 'a')) +
+               "define internal ptr @_RNvXmethod(ptr %self) { ret ptr %self }\n"
+               "define ptr @element(ptr %slot, i64 %i) {\n"
+               "  %base = load ptr, ptr %slot\n"
+               "  %p = getelementptr " +
+               Flags + " { i64, [96 x i8], " + Last +
+               " }, ptr %base, i64 %i\n"
+               "  %v = call ptr @_RNvXmethod(ptr %p)\n"
+               "  ret ptr %v\n}\n")
+                  .str();
+    LLVMContext C;
+    auto M = read(C, IR);
+    if (!M)
+      return false;
+    ohm::prepareLocalImplMethods(*M);
+    Bytes Names;
+    return ohm::writeTraitImportSignature(*M, Input, Names);
+  };
+
+  // Both types occupy 112 bytes after rounding up to the alignment.
+  Bytes Padding, Field, Larger, Unbounded;
+  ASSERT_TRUE(key("[1 x i8]", "inbounds", Padding));
+  ASSERT_TRUE(key("i8", "inbounds", Field));
+  EXPECT_EQ(Padding, Field);
+  ASSERT_TRUE(key("[9 x i8]", "inbounds", Larger));
+  EXPECT_NE(Padding, Larger);
+  ASSERT_TRUE(key("i8", "", Unbounded));
+  EXPECT_NE(Field, Unbounded);
 }
 
 constexpr StringLiteral Barrier =
