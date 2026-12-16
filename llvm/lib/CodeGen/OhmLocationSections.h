@@ -25,7 +25,8 @@ class LocationSections {
   SmallVector<uint32_t, 0> Lines;
 
   static bool plain(const GlobalVariable &G) {
-    return !G.hasAttributes() && !G.hasPartition() &&
+    // Per-global models can require a different (e.g. large data) section.
+    return !G.getCodeModel() && !G.hasAttributes() && !G.hasPartition() &&
            !G.hasSanitizerMetadata() &&
            G.getVisibility() == GlobalValue::DefaultVisibility;
   }

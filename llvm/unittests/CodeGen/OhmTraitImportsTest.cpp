@@ -372,6 +372,19 @@ TEST(OhmTraitImports, LeavesSharedPathsAndReservedSymbolsAlone) {
   }
 }
 
+TEST(OhmTraitImports, RespectsPerGlobalCodeModels) {
+  for (auto Name : {"file", "loc0"}) {
+    LLVMContext C;
+    auto M = read(C, locations(1, 9));
+    ASSERT_TRUE(M);
+    M->getNamedGlobal(Name)->setCodeModel(CodeModel::Large);
+    ohm::LocationSections L;
+    L.prepare(*M, CodeModel::Small, [](StringRef) { ADD_FAILURE(); });
+    EXPECT_TRUE(L.definitions().empty());
+    EXPECT_TRUE(M->getNamedGlobal("loc0")->hasInitializer());
+  }
+}
+
 static bool snapshot(StringRef IR, Bytes &Key, Bytes &Manifest) {
   LLVMContext Context;
   auto M = read(Context, IR);
