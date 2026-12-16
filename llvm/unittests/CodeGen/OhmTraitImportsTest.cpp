@@ -8,7 +8,9 @@
 
 #include "../../lib/CodeGen/OhmLocationSections.h"
 #include "../../lib/CodeGen/OhmTraitImports.h"
+#include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -304,13 +306,14 @@ static bool emit(StringRef IR, Bytes &Object, bool DataSections = false,
   return true;
 }
 
-static std::string locations(unsigned Line, unsigned Column) {
+static std::string locations(unsigned Line, unsigned Column,
+                             unsigned Declarations = 510) {
   std::string IR =
       "target triple = \"x86_64-unknown-linux-gnu\"\n"
       "@file = private unnamed_addr constant [5 x i8] c\"a.rs\\00\", align 1\n"
       "declare void @_Rcallee(ptr)\n";
   raw_string_ostream OS(IR);
-  for (unsigned I = 0; I < 510; ++I)
+  for (unsigned I = 0; I < Declarations; ++I)
     OS << "declare void @other" << I << "()\n";
   for (unsigned I = 0; I < 256; ++I) {
     char Tail[16];
@@ -343,6 +346,87 @@ static bool buildLocations(StringRef Text, ohm::LocationSections &Locations,
     M.print(OS, nullptr);
     M.appendModuleInlineAsm(Locations.definitions());
   });
+}
+
+// Keep the module small enough that a line change alone is not projected.
+static std::string summaries(unsigned Line, StringRef Short, bool WrongSize) {
+  std::string IR = locations(Line, 9, 0);
+  raw_string_ostream OS(IR);
+  unsigned N = Short.size();
+  OS << "@short = private unnamed_addr constant [" << N << " x i8] c\"" << Short
+     << "\", align 1\n"
+     << "@long = private unnamed_addr constant [" << N + 7 << " x i8] c\""
+     << Short
+     << ".\\0A\\0Amore\", align 1\n"
+        "declare void @_Rtext(ptr, i64)\n"
+        "define void @describe() {\n"
+        "call void @_Rtext(ptr @short, i64 "
+     << N
+     << ")\n"
+        "call void @_Rtext(ptr @long, i64 "
+     << N + 7 << ")\n";
+  if (WrongSize)
+    OS << "call void @_Rtext(ptr @short, i64 " << N - 1 << ")\n";
+  OS << "ret void\n}\n";
+  return IR;
+}
+
+TEST(OhmTraitImports, DescriptionPaddingIsNotPartOfTheObject) {
+  LLVMContext C;
+  auto M = read(C, summaries(1, "a", false));
+  ASSERT_TRUE(M);
+  // Existing strings and their replacements must stay in address space 0.
+  M->setDataLayout("e-p:64:64-G1");
+  ohm::LocationSections L;
+  L.prepare(*M, CodeModel::Small, [](StringRef) {}, false);
+  ASSERT_FALSE(L.definitions().empty());
+
+  // After inlining a callee, llvm.objectsize with the minimum flag must
+  // not promise more bytes than the original string contains.
+  ObjectSizeOpts Opts;
+  Opts.EvalMode = ObjectSizeOpts::Mode::Min;
+  const uint64_t OriginalSizes[] = {1, 8}; // "a" and "a.\n\nmore"
+  unsigned Calls = 0;
+  for (auto &I : M->getFunction("describe")->getEntryBlock()) {
+    auto *Call = dyn_cast<CallInst>(&I);
+    if (!Call)
+      continue;
+    ASSERT_LT(Calls, 2u);
+    uint64_t Size;
+    if (getObjectSize(Call->getArgOperand(0), Size, M->getDataLayout(), nullptr,
+                      Opts))
+      EXPECT_LE(Size, OriginalSizes[Calls]);
+    ++Calls;
+  }
+  EXPECT_EQ(Calls, 2u);
+}
+
+TEST(OhmTraitImports, MovedLinesAndDescriptionsMatchFreshELF) {
+  ASSERT_FALSE(InitializeNativeTargetAsmParser());
+  ohm::LocationSections Old, New;
+  Bytes A, B;
+  std::vector<std::string> KA, KB;
+  ASSERT_TRUE(buildLocations(summaries(1, "Short", false), Old, KA, A, false));
+  ASSERT_TRUE(
+      buildLocations(summaries(5, "Longer text", false), New, KB, B, false));
+  ASSERT_FALSE(New.definitions().empty());
+  ASSERT_EQ(KA, KB);
+  ASSERT_NE(A, B);
+  std::string Cached(A.begin(), A.end());
+  ASSERT_TRUE(New.restore(Cached));
+  EXPECT_EQ(Cached, std::string(B.begin(), B.end()));
+  ASSERT_TRUE(Old.restore(Cached));
+  EXPECT_EQ(Cached, std::string(A.begin(), A.end()));
+}
+
+TEST(OhmTraitImports, DifferentLengthAtSecondCallRetainsDescription) {
+  ASSERT_FALSE(InitializeNativeTargetAsmParser());
+  ohm::LocationSections L;
+  Bytes Object;
+  std::vector<std::string> Key;
+  ASSERT_TRUE(
+      buildLocations(summaries(1, "Short", true), L, Key, Object, false));
+  EXPECT_TRUE(L.definitions().empty());
 }
 
 TEST(OhmTraitImports, MovedLocationsMatchFreshELF) {
