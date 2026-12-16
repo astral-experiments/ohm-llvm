@@ -384,6 +384,33 @@ TEST(OhmTraitImports, ReturnedLineOnlyLocationMovesIndependently) {
   EXPECT_EQ(Cached, std::string(B.begin(), B.end()));
 }
 
+TEST(OhmTraitImports, MoveOneLocationOutsideLargestGroup) {
+  ASSERT_FALSE(InitializeNativeTargetAsmParser());
+  auto ir = [](StringRef File, StringRef Byte) {
+    return locations(1, 9) +
+           "@second = private unnamed_addr constant [5 x i8] c\"" +
+           File.str() +
+           "\\00\", align 1\n"
+           "@s = private unnamed_addr constant <{ ptr, [16 x i8] }> "
+           "<{ ptr @second, [16 x i8] c\"\\04\\00\\00\\00\\00\\00\\00\\00\\" +
+           Byte.str() + "\\00\\00\\00\\05\\00\\00\\00\" }>, align 8\n"
+           "define void @other_file() {\ncall void @_Rcallee(ptr @s)\n"
+           "ret void\n}\n";
+  };
+  ohm::LocationSections Old, New, Renamed;
+  Bytes A, B, C;
+  std::vector<std::string> KA, KB, KC;
+  ASSERT_TRUE(buildLocations(ir("b.rs", "01"), Old, KA, A, false));
+  ASSERT_TRUE(buildLocations(ir("b.rs", "02"), New, KB, B, false));
+  ASSERT_EQ(KA, KB);
+  ASSERT_NE(A, B);
+  std::string Cached(A.begin(), A.end());
+  ASSERT_TRUE(New.restore(Cached));
+  EXPECT_EQ(Cached, std::string(B.begin(), B.end()));
+  ASSERT_TRUE(buildLocations(ir("c.rs", "02"), Renamed, KC, C, false));
+  EXPECT_NE(KB, KC);
+}
+
 TEST(OhmTraitImports, LeavesSharedPathsAndReservedSymbolsAlone) {
   for (auto Extra : {"@other_use = global ptr @file\n",
                      "@\"\\01.Lohm.loc.7\" = external global i8\n"}) {
