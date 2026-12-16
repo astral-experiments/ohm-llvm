@@ -1347,6 +1347,43 @@ static bool isScalarComparison(Function &F) {
          });
 }
 
+// A Rust trait method can take a reference to an element of a slice. Adding
+// a field in padding changes the type in the GEP but leaves the stride and
+// callee unchanged. Canonicalize the live IR before hashing and optimization.
+// A single index uses only the allocation size, so all intermediate offsets
+// and nowrap conditions are identical. Restrict this to large aggregates
+// reached through a loaded pointer and passed straight to a local method.
+static void canonicalizeTraitStrides(Function &F, const DataLayout &DL) {
+  if (!F.hasLocalLinkage() || !F.getName().starts_with("_RNvX") ||
+      F.arg_empty() || !F.getFunctionType()->getParamType(0)->isPointerTy())
+    return;
+
+  for (Use &U : F.uses()) {
+    auto *CB = dyn_cast<CallBase>(U.getUser());
+    if (!CB || !CB->isCallee(&U) ||
+        CB->getFunctionType() != F.getFunctionType())
+      continue;
+    auto *GEP = dyn_cast<GetElementPtrInst>(CB->getArgOperand(0));
+    if (!GEP || !GEP->hasOneUse() || GEP->getNumIndices() != 1 ||
+        isa<Constant>(GEP->getOperand(1)) ||
+        !isa<LoadInst>(GEP->getPointerOperand()))
+      continue;
+    auto *ST = dyn_cast<StructType>(GEP->getSourceElementType());
+    if (!ST || !ST->isLiteral() || !ST->isSized())
+      continue;
+    TypeSize Size = DL.getTypeAllocSize(ST);
+    if (Size.isScalable() || Size.getFixedValue() < 64 ||
+        Size.getFixedValue() > UINT64_MAX / 8)
+      continue;
+    Type *Byte = Type::getInt8Ty(F.getContext());
+    if (DL.getTypeAllocSize(Byte).getFixedValue() != 1)
+      continue;
+    auto *Stride = ArrayType::get(Byte, Size.getFixedValue());
+    GEP->setSourceElementType(Stride);
+    GEP->setResultElementType(Stride);
+  }
+}
+
 static std::optional<std::string> localImplMethodName(Function &F) {
   StringRef Name = F.getName();
   StringRef Path = Name;
@@ -1401,9 +1438,11 @@ void llvm::ohm::prepareLocalImplMethods(Module &M) {
     Function *F;
   };
   SmallVector<Method, 4> Methods;
-  for (Function &F : M)
+  for (Function &F : M) {
+    canonicalizeTraitStrides(F, M.getDataLayout());
     if (auto Name = localImplMethodName(F))
       Methods.push_back({std::move(*Name), &F});
+  }
   if (Methods.empty() || !canIntroduceRustSymbols(M))
     return;
 
