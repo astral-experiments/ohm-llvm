@@ -16,12 +16,15 @@ import tempfile
 
 
 SITE = """#[inline(never)]
-pub fn site() -> &'static std::panic::Location<'static> {
-    std::panic::Location::caller()
+pub fn site() -> (&'static std::panic::Location<'static>, *const u8) {
+    let loc = std::panic::Location::caller();
+    (loc, loc.file().as_ptr())
 }
 """
 MAIN = """fn main() {
-    let (a, b) = (left::site(), right::site());
+    let ((a, pa), (b, pb)) = (left::site(), right::site());
+    assert_eq!(pa, std::hint::black_box(a).file().as_ptr());
+    assert_eq!(pb, std::hint::black_box(b).file().as_ptr());
     println!("{a} {b} {}", std::ptr::eq(a, b));
 }
 """
@@ -59,9 +62,25 @@ def test(root):
     include("left", "SITE_A")
     include("right", "SITE_A")
 
+    # LLD -O0 keeps duplicate private string constants distinct. Otherwise
+    # merging the strings can mask a mismatch between a folded filename
+    # access and a load from the prevailing record. Only change the final link.
+    libdir = subprocess.check_output(["rustc", "--print", "target-libdir"], text=True)
+    linker = Path(libdir.strip()).parent / "bin" / "gcc-ld"
+
     def check(first, shared):
         subprocess.run(
-            ["cargo", "build", "--offline", "-p", "viewer"],
+            [
+                "cargo",
+                "rustc",
+                "--offline",
+                "-p",
+                "viewer",
+                "--",
+                f"-Clink-arg=-B{linker}",
+                "-Clink-arg=-fuse-ld=lld",
+                "-Clink-arg=-Wl,-O0",
+            ],
             cwd=root,
             env=dict(
                 os.environ,
@@ -73,19 +92,19 @@ def test(root):
             check=True,
         )
         actual = subprocess.check_output([root / "target/debug/viewer"], text=True)
-        expected = f"{src}/{first} {a}:3:5 {str(shared).lower()}\n"
+        expected = f"{src}/{first} {a}:3:15 {str(shared).lower()}\n"
         if actual != expected:
             raise AssertionError(f"expected {expected!r}, got {actual!r}")
 
-    check("a.rs:3:5", True)
+    check("a.rs:3:15", True)
     include("left", "SITE_B")
-    check("b.rs:3:5", False)
+    check("b.rs:3:15", False)
     b.write_text("\n" + SITE)
-    check("b.rs:4:5", False)
-    b.write_text("\n" + SITE.replace("    std::panic", "        std::panic"))
-    check("b.rs:4:9", False)
+    check("b.rs:4:15", False)
+    b.write_text("\n" + SITE.replace("    let loc", "        let loc"))
+    check("b.rs:4:19", False)
     include("left", "SITE_A")
-    check("a.rs:3:5", True)
+    check("a.rs:3:15", True)
 
 
 if __name__ == "__main__":
