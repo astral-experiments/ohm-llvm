@@ -1347,6 +1347,47 @@ static bool isScalarComparison(Function &F) {
          });
 }
 
+// A small field added at the end of a Rust struct can consume padding
+// without changing the stride of a slice iterator. Keep the large leading
+// field to avoid making unrelated iterator specializations look identical.
+// The name and trailing byte array are cost filters, not layout assumptions.
+static void canonicalizeIteratorStrides(Function &F, const DataLayout &DL) {
+  if (!F.hasLocalLinkage() || !F.getName().starts_with("_RNv") ||
+      !F.getName().contains("4core5slice4iter"))
+    return;
+  Type *Byte = Type::getInt8Ty(F.getContext());
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      auto *GEP = dyn_cast<GetElementPtrInst>(&I);
+      // Only the allocation size matters to a single index, including
+      // the nowrap conditions. A second index can observe field offsets.
+      if (!GEP || GEP->getNumIndices() != 1)
+        continue;
+      auto *ST = dyn_cast<StructType>(GEP->getSourceElementType());
+      if (!ST || !ST->isLiteral() || ST->isPacked() ||
+          ST->getNumElements() < 3)
+        continue;
+      auto *Last = dyn_cast<ArrayType>(ST->elements().back());
+      if (!Last || Last->getElementType() != Byte || !ST->isSized())
+        continue;
+      TypeSize Size = DL.getTypeAllocSize(ST);
+      if (Size.isScalable())
+        continue;
+      Type *First = ST->getElementType(0);
+      uint64_t Prefix = DL.getTypeAllocSize(First).getFixedValue();
+      uint64_t Tail = Size.getFixedValue() - Prefix;
+      if (Prefix < 64 || !Tail || Tail > DL.getPointerSize())
+        continue;
+      auto *Stride = StructType::get(First, ArrayType::get(Byte, Tail));
+      if (DL.getTypeAllocSize(Stride) != Size ||
+          DL.getABITypeAlign(Stride) != DL.getABITypeAlign(ST))
+        continue;
+      GEP->setSourceElementType(Stride);
+      GEP->setResultElementType(Stride);
+    }
+  }
+}
+
 static std::optional<std::string> localImplMethodName(Function &F) {
   StringRef Name = F.getName();
   StringRef Path = Name;
@@ -1401,9 +1442,11 @@ void llvm::ohm::prepareLocalImplMethods(Module &M) {
     Function *F;
   };
   SmallVector<Method, 4> Methods;
-  for (Function &F : M)
+  for (Function &F : M) {
+    canonicalizeIteratorStrides(F, M.getDataLayout());
     if (auto Name = localImplMethodName(F))
       Methods.push_back({std::move(*Name), &F});
+  }
   if (Methods.empty() || !canIntroduceRustSymbols(M))
     return;
 

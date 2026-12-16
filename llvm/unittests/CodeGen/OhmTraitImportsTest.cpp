@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "../../lib/CodeGen/OhmDebugObjectCache.h"
 #include "../../lib/CodeGen/OhmTraitImports.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/LLVMContext.h"
@@ -83,6 +84,44 @@ static bool signature(StringRef IR, Bytes &Input) {
   auto M = read(C, IR);
   Bytes Names;
   return M && ohm::writeTraitImportSignature(*M, Input, Names);
+}
+
+TEST(OhmTraitImports, SliceIteratorStrideAndFieldOffsets) {
+  auto key = [](StringRef Type, StringRef Indices, Bytes &Input) {
+    auto IR = (Twine(withLines(Name, 10, 'a')) +
+               "define internal ptr @_RNvNtNtC4core5slice4iter4next("
+               "ptr %base, i64 %i) {\n"
+               "  %p = getelementptr inbounds " +
+               Type + ", ptr %base, i64 %i" + Indices +
+               "\n  ret ptr %p\n}\n"
+               "define ptr @advance(ptr %base, i64 %i) {\n"
+               "  %v = call ptr @_RNvNtNtC4core5slice4iter4next("
+               "ptr %base, i64 %i)\n"
+               "  ret ptr %v\n}\n")
+                  .str();
+    LLVMContext C;
+    auto M = read(C, IR);
+    if (!M)
+      return false;
+    ohm::prepareLocalImplMethods(*M);
+    Bytes Names;
+    return ohm::writeTraitImportSignature(*M, Input, Names);
+  };
+
+  // Both strides are 104, but field 2 starts at offsets 97 and 100.
+  StringRef Before = "{ [12 x i64], i8, [7 x i8] }";
+  StringRef After = "{ [12 x i64], i32, i8, [3 x i8] }";
+  Bytes Old, New, Longer, OldField, NewField, Other;
+  ASSERT_TRUE(key(Before, "", Old));
+  ASSERT_TRUE(key(After, "", New));
+  EXPECT_EQ(Old, New);
+  ASSERT_TRUE(key("{ [13 x i64], i32, i8, [3 x i8] }", "", Longer));
+  EXPECT_NE(New, Longer);
+  ASSERT_TRUE(key(Before, ", i32 2", OldField));
+  ASSERT_TRUE(key(After, ", i32 2", NewField));
+  EXPECT_NE(OldField, NewField);
+  ASSERT_TRUE(key("{ [12 x ptr], i8, [7 x i8] }", "", Other));
+  EXPECT_NE(Old, Other);
 }
 
 constexpr StringLiteral Barrier =
