@@ -10,6 +10,7 @@
 #include "OhmLeafObject.h"
 #include "OhmTraitImports.h"
 #include "llvm-c/Core.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
@@ -1431,8 +1432,7 @@ static void dropConstantArgumentRanges(Function &F) {
 //
 // Only the ordinary non-LTO ELF path below calls this. Run before either
 // cache key and before optimization. The new definitions (unlike private
-// caller records) cannot be projected by a line-moving cache. Each key sees
-// the very same contents, name, and linkage as a compiler on a miss.
+// caller records) cannot be projected by a line-moving cache.
 static void coalesceRustLocations(Module &M, const TargetMachine &TM) {
   if (TM.getCodeModel() != CodeModel::Small ||
       TM.getRelocationModel() != Reloc::PIC_ || M.getModuleFlag("ProfileSummary") ||
@@ -1451,30 +1451,66 @@ static void coalesceRustLocations(Module &M, const TargetMachine &TM) {
              Path.substr(47).starts_with("/library/") &&
              llvm::all_of(Path.substr(7, 40), isHexDigit)));
   };
-  bool CheckedNames = false;
+
+  // Inspect the private records before changing their shared filename.
+  struct Candidate {
+    GlobalVariable *Record;
+    StringRef Tail;
+  };
+  MapVector<GlobalVariable *, SmallVector<Candidate, 1>> ByFile;
   for (GlobalVariable &G : M.globals()) {
     auto R = ohm_location::readRecord(G);
     if (!R || !R->HasColumn || !dependency(R->Path) || !plain(G) ||
         !plain(*R->File) || R->File->getAlign() != Align(1) || G.use_empty() ||
         !llvm::all_of(G.users(), [](const User *U) { return isa<Instruction>(U); }))
       continue;
-    if (!CheckedNames && !canIntroduceRustSymbols(M))
+    if (ByFile.empty() && !canIntroduceRustSymbols(M))
       return;
-    CheckedNames = true;
-    // Both globals are private, constant and global unnamed_addr. Bind the
-    // exact filename bytes including NUL, followed by the fixed 16-byte tail
-    // (length, line, column) of this packed, 8-byte aligned record. Use a
-    // compiler-reserved namespace containing a non-identifier character.
-    BLAKE3 Hash;
-    Hash.update(cast<ConstantDataArray>(R->File->getInitializer())->getAsString());
-    Hash.update(R->Tail->getAsString());
-    std::string Name = "__rustc_ohm_loc_v3." + toHex(Hash.final());
-    if (M.getNamedValue(Name))
-      continue;
+    auto *File = cast<GlobalVariable>(G.getInitializer()->getOperand(0));
+    ByFile[File].push_back({&G, R->Tail->getAsString()});
+  }
+
+  // A folded load from an ODR record must return the very same pointer as
+  // a load from the prevailing definition. Name the original filename global
+  // (including any direct uses) and give both definitions significant address.
+  auto share = [](GlobalVariable &G, StringRef Name) {
     G.setName(Name);
+    G.setUnnamedAddr(GlobalValue::UnnamedAddr::None);
     G.setLinkage(GlobalValue::LinkOnceODRLinkage);
     G.setVisibility(GlobalValue::HiddenVisibility);
     G.setDSOLocal(true);
+  };
+  auto simpleUse = [](const User *U) {
+    if (isa<Instruction>(U))
+      return true;
+    // No aliases or other uses with linkage constraints.
+    return isa<ConstantStruct>(U) && llvm::all_of(U->users(), [](const User *V) {
+      const auto *G = dyn_cast<GlobalVariable>(V);
+      return G && G->hasPrivateLinkage();
+    });
+  };
+  for (auto &[File, Candidates] : ByFile) {
+    if (!llvm::all_of(File->users(), simpleUse))
+      continue;
+    BLAKE3 Path;
+    Path.update(cast<ConstantDataArray>(File->getInitializer())->getAsString());
+    auto Digest = Path.final();
+    std::string FileName = "__rustc_ohm_path_v4." + toHex(Digest);
+    if (M.getNamedValue(FileName))
+      continue;
+    // Bind every filename byte including NUL, then the exact 16-byte tail
+    // (length, line, column) of this packed, 8-byte aligned record.
+    for (auto &[Record, Tail] : Candidates) {
+      BLAKE3 Hash;
+      Hash.update(Digest);
+      Hash.update(Tail);
+      std::string Name = "__rustc_ohm_loc_v4." + toHex(Hash.final());
+      if (M.getNamedValue(Name))
+        continue;
+      if (File->hasPrivateLinkage())
+        share(*File, FileName);
+      share(*Record, Name);
+    }
   }
 }
 
