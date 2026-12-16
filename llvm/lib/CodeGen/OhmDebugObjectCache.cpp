@@ -851,19 +851,18 @@ std::string inputShape(const Module &M, bool ProbeLineMovement) {
 // spelling of selected Rust method imports projected out. Verify the
 // method paths and restore their current bindings before replay.
 bool tryTraitObject(Module &M, TargetMachine &TM, const Invocation &I,
-                    StringRef Output, bool HasBarrier, void **Ticket) {
+                    StringRef Output, bool HasBarrier, bool Leaf, void **Ticket) {
   if (TM.getOptLevel() != CodeGenOptLevel::Less)
     return false;
   auto Trait = std::make_unique<TraitOrigin>();
   Trait->TM = &TM;
   SmallVector<char, 0> Input;
   BLAKE3 H;
-  // Limit this to units with a register barrier: they cannot use the
-  // regular pre-optimization leaf lookup. Keep that path undisturbed.
+  // Do not disturb units eligible for the pre-optimization leaf lookup.
   ohm::LocationSections Locations;
-  if (HasBarrier)
+  if (HasBarrier || !Leaf)
     Locations.prepare(M, TM.getCodeModel(),
-                      [&](StringRef Field) { frame(H, Field); });
+                      [&](StringRef Field) { frame(H, Field); }, HasBarrier);
   // The signature writer rejects module assembly. Only the fixed-width line
   // numbers are omitted from the key. Install definitions on every miss,
   // including a declined signature.
@@ -1513,7 +1512,7 @@ extern "C" int ohm_early_object_begin_v1(LLVMModuleRef Ref,
       }
     }
     if (Large && tryTraitObject(M, Machine, I, StringRef(Output, Length),
-                                HasBarrier, Ticket))
+                                HasBarrier, Leaf, Ticket))
       return 1;
     if (!Key.empty())
       startLeafObject(M, Machine, std::move(Key), std::move(Input), Ticket);

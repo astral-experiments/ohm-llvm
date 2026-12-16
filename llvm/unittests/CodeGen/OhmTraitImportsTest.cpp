@@ -331,31 +331,83 @@ static std::string locations(unsigned Line, unsigned Column) {
   return IR;
 }
 
+static bool buildLocations(StringRef Text, ohm::LocationSections &Locations,
+                           std::vector<std::string> &Key, Bytes &Object,
+                           bool HasBarrier) {
+  return emit(Text, Object, false, false, [&](Module &M) {
+    Locations.prepare(
+        M, CodeModel::Small, [&](StringRef Field) { Key.push_back(Field.str()); },
+        HasBarrier);
+    Key.emplace_back();
+    raw_string_ostream OS(Key.back());
+    M.print(OS, nullptr);
+    M.appendModuleInlineAsm(Locations.definitions());
+  });
+}
+
 TEST(OhmTraitImports, MovedLocationsMatchFreshELF) {
   ASSERT_FALSE(InitializeNativeTargetAsmParser());
   ohm::LocationSections Old, New, Changed;
   Bytes A, B, C;
   std::vector<std::string> KA, KB, KC;
-  auto build = [](StringRef Text, ohm::LocationSections &Locations,
-                  std::vector<std::string> &Key, Bytes &Object) {
-    return emit(Text, Object, false, false, [&](Module &M) {
-      Locations.prepare(M, CodeModel::Small,
-                        [&](StringRef Field) { Key.push_back(Field.str()); });
-      Key.emplace_back();
-      raw_string_ostream OS(Key.back());
-      M.print(OS, nullptr);
-      M.appendModuleInlineAsm(Locations.definitions());
-    });
-  };
-  ASSERT_TRUE(build(locations(1, 9), Old, KA, A));
-  ASSERT_TRUE(build(locations(260, 9), New, KB, B));
+  ASSERT_TRUE(buildLocations(locations(1, 9), Old, KA, A, true));
+  ASSERT_TRUE(buildLocations(locations(260, 9), New, KB, B, true));
   ASSERT_EQ(KA, KB);
   ASSERT_NE(A, B);
   std::string Cached(A.begin(), A.end());
   ASSERT_TRUE(New.restore(Cached));
   EXPECT_EQ(Cached, std::string(B.begin(), B.end()));
 
-  ASSERT_TRUE(build(locations(260, 10), Changed, KC, C));
+  ASSERT_TRUE(buildLocations(locations(260, 10), Changed, KC, C, true));
+  EXPECT_NE(KB, KC);
+}
+
+TEST(OhmTraitImports, ReturnedLineOnlyLocationMovesIndependently) {
+  ASSERT_FALSE(InitializeNativeTargetAsmParser());
+  auto ir = [](StringRef Byte) {
+    return locations(1, 9) +
+           "@bare = private unnamed_addr constant [4 x i8] c\"a.rs\", align 1\n"
+           "@r = private unnamed_addr constant <{ ptr, [12 x i8], [4 x i8] }> "
+           "<{ ptr @bare, [12 x i8] c\"\\04\\00\\00\\00\\00\\00\\00\\00\\" +
+           Byte.str() + "\\00\\00\\00\", [4 x i8] undef }>, align 8\n"
+           "define ptr @location() { ret ptr @r }\n";
+  };
+  ohm::LocationSections Old, New;
+  Bytes A, B;
+  std::vector<std::string> KA, KB;
+  ASSERT_TRUE(buildLocations(ir("01"), Old, KA, A, false));
+  ASSERT_TRUE(buildLocations(ir("80"), New, KB, B, false));
+  ASSERT_EQ(KA, KB);
+  ASSERT_NE(A, B);
+  std::string Cached(A.begin(), A.end());
+  ASSERT_TRUE(New.restore(Cached));
+  EXPECT_EQ(Cached, std::string(B.begin(), B.end()));
+}
+
+TEST(OhmTraitImports, MoveOneLocationOutsideLargestGroup) {
+  ASSERT_FALSE(InitializeNativeTargetAsmParser());
+  auto ir = [](StringRef File, StringRef Byte) {
+    return locations(1, 9) +
+           "@second = private unnamed_addr constant [5 x i8] c\"" +
+           File.str() +
+           "\\00\", align 1\n"
+           "@s = private unnamed_addr constant <{ ptr, [16 x i8] }> "
+           "<{ ptr @second, [16 x i8] c\"\\04\\00\\00\\00\\00\\00\\00\\00\\" +
+           Byte.str() + "\\00\\00\\00\\05\\00\\00\\00\" }>, align 8\n"
+           "define void @other_file() {\ncall void @_Rcallee(ptr @s)\n"
+           "ret void\n}\n";
+  };
+  ohm::LocationSections Old, New, Renamed;
+  Bytes A, B, C;
+  std::vector<std::string> KA, KB, KC;
+  ASSERT_TRUE(buildLocations(ir("b.rs", "01"), Old, KA, A, false));
+  ASSERT_TRUE(buildLocations(ir("b.rs", "02"), New, KB, B, false));
+  ASSERT_EQ(KA, KB);
+  ASSERT_NE(A, B);
+  std::string Cached(A.begin(), A.end());
+  ASSERT_TRUE(New.restore(Cached));
+  EXPECT_EQ(Cached, std::string(B.begin(), B.end()));
+  ASSERT_TRUE(buildLocations(ir("c.rs", "02"), Renamed, KC, C, false));
   EXPECT_NE(KB, KC);
 }
 
@@ -366,7 +418,7 @@ TEST(OhmTraitImports, LeavesSharedPathsAndReservedSymbolsAlone) {
     auto M = read(C, locations(1, 9) + Extra);
     ASSERT_TRUE(M);
     ohm::LocationSections L;
-    L.prepare(*M, CodeModel::Small, [](StringRef) { ADD_FAILURE(); });
+    L.prepare(*M, CodeModel::Small, [](StringRef) { ADD_FAILURE(); }, true);
     EXPECT_TRUE(L.definitions().empty());
     EXPECT_TRUE(M->getNamedGlobal("loc0")->hasInitializer());
   }
@@ -379,7 +431,7 @@ TEST(OhmTraitImports, RespectsPerGlobalCodeModels) {
     ASSERT_TRUE(M);
     M->getNamedGlobal(Name)->setCodeModel(CodeModel::Large);
     ohm::LocationSections L;
-    L.prepare(*M, CodeModel::Small, [](StringRef) { ADD_FAILURE(); });
+    L.prepare(*M, CodeModel::Small, [](StringRef) { ADD_FAILURE(); }, true);
     EXPECT_TRUE(L.definitions().empty());
     EXPECT_TRUE(M->getNamedGlobal("loc0")->hasInitializer());
   }

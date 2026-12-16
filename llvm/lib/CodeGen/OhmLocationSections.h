@@ -4,7 +4,7 @@
 #ifndef LLVM_LIB_CODEGEN_OHMLOCATIONSECTIONS_H
 #define LLVM_LIB_CODEGEN_OHMLOCATIONSECTIONS_H
 
-#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -15,7 +15,7 @@
 #include "llvm/Support/Format.h"
 
 namespace llvm::ohm {
-// Isolate the data that changes when lines move in one large source file.
+// Isolate the data that changes when source lines move.
 // Keep the addresses in IR but define the records in the assembler: neither
 // the optimizer nor instruction selection can bake a donor line into code.
 // On both a miss and a hit every byte but the fixed-width line words is
@@ -27,7 +27,7 @@ class LocationSections {
   static bool plain(const GlobalVariable &G) {
     // Per-global models can require a different (e.g. large data) section.
     return !G.getCodeModel() && !G.hasAttributes() && !G.hasPartition() &&
-           !G.hasSanitizerMetadata() &&
+           !G.hasImplicitSection() && !G.hasSanitizerMetadata() &&
            G.getVisibility() == GlobalValue::DefaultVisibility;
   }
 
@@ -36,7 +36,8 @@ class LocationSections {
     return !G.use_empty() && all_of(G.uses(), [](const Use &U) {
       const Function *F;
       unsigned I;
-      return ohm_location::passedToCallee(U, F, I);
+      return isa<ReturnInst>(U.getUser()) ||
+             ohm_location::passedToCallee(U, F, I);
     });
   }
 
@@ -48,38 +49,51 @@ public:
   /// On success the caller must append definitions() after taking the
   /// closed IR signature, even if the cache declines to enroll the object.
   void prepare(Module &M, CodeModel::Model Model,
-               function_ref<void(StringRef)> ExtendKey) {
+               function_ref<void(StringRef)> ExtendKey, bool HasBarrier) {
     const Triple &T = M.getTargetTriple();
     if (M.size() < 512 || T.getArch() != Triple::x86_64 || !T.isOSLinux() ||
-        M.global_size() < 257 || !T.isOSBinFormatELF() ||
+        M.global_size() < 5 || !T.isOSBinFormatELF() ||
         Model != CodeModel::Small || M.getDataLayout().getPointerSize() != 8 ||
         !M.getDataLayout().isLittleEndian())
       return;
 
-    // Bound the extra assembly and ELF sections. A small group rarely
-    // justifies giving up constant propagation through the record.
-    // Pick the largest group, in module order, and leave unrelated constants
-    // available to the optimizer.
-    DenseMap<const GlobalVariable *, unsigned> Counts;
-    SmallVector<std::pair<GlobalVariable *, ohm_location::Record>, 0> Records;
-    const GlobalVariable *File = nullptr;
-    unsigned Largest = 0;
+    // Moving even one call in a second file otherwise defeats a match for
+    // the whole unit. Group by the actual global, not just the spelling:
+    // two arrays with the same bytes need not have the same users.
+    struct Entry {
+      GlobalVariable *G;
+      ohm_location::Record Record;
+    };
+    MapVector<const GlobalVariable *, SmallVector<Entry, 2>> Files;
     for (GlobalVariable &G : M.globals()) {
       auto R = ohm_location::readRecord(G);
-      if (!R || !R->HasColumn || R->File->getParent() != &M || !plain(G) ||
-          !direct(G) || !G.getInitializer()->hasOneUse() ||
+      // Relative paths are more likely to be edited. Keep the large-group
+      // exception for absolute paths in units with a register barrier.
+      if (!R || (!HasBarrier && R->Path.starts_with("/")) ||
+          R->File->getParent() != &M || !plain(G) || !direct(G) ||
+          !G.getInitializer()->hasOneUse() ||
           G.getInitializer()->isUsedByMetadata())
         continue;
-      Records.emplace_back(&G, *R);
-      if (++Counts[R->File] > Largest) {
-        Largest = Counts[R->File];
-        File = R->File;
-      }
+      Files[R->File].push_back({&G, *R});
     }
-    // Each record has a separate path operand (in a distinct initializer).
-    // Only move a file if all its uses are accounted for.
-    if (Largest < 256 || Largest > 4096 || !plain(*File) || !File->getAlign() ||
-        !File->hasNUses(Largest))
+    Files.remove_if([&](const auto &KV) {
+      return KV.second.front().Record.Path.starts_with("/") &&
+             KV.second.size() < 256;
+    });
+
+    // Every reference to a selected filename must be through one of its
+    // distinct record initializers. Bound the extra assembly and sections.
+    size_t Count = 0, PathBytes = 0;
+    for (auto &[File, Group] : Files) {
+      if (!plain(*File) || !File->getAlign() ||
+          !File->hasNUses(Group.size()))
+        return;
+      Count += Group.size();
+      PathBytes += Group.front().Record.Path.size();
+      if (Count > 4096 || PathBytes > 65536)
+        return;
+    }
+    if (Count < 4)
       return;
 
     // ordinaryModule checked all inline assembly. Reserve the local symbol
@@ -93,43 +107,56 @@ public:
     for (auto &C : M.getComdatSymbolTable())
       if (C.first().contains("ohm.loc."))
         return;
-    StringRef Bytes =
-        cast<ConstantDataArray>(File->getInitializer())->getAsString();
-    if (Bytes.size() > 4096)
-      return;
-
+    ExtendKey("ohm-location-sections-v3");
+    ExtendKey(utostr(Files.size()));
     raw_string_ostream S(Assembly);
-    S << ".pushsection .rodata.str1.1.ohm.loc.file,\"aMS\",@progbits,1\n"
-         ".Lohm.loc.file:\n.byte ";
-    for (unsigned char C : Bytes.drop_back())
-      S << unsigned(C) << ',';
-    S << "0\n.popsection\n";
-    std::string Columns;
-    for (auto &[G, R] : Records) {
-      if (R.File != File)
-        continue;
-      StringRef Tail = R.Tail->getAsString();
-      uint32_t Line = support::endian::read32le(Tail.data() + 8);
-      uint32_t Column = support::endian::read32le(Tail.data() + 12);
-      Columns.append(Tail.take_back(4));
-      auto Name = ".Lohm.loc." + utostr(Lines.size());
-      // A separate relocation-bearing read-only section permits linker GC.
-      S << ".pushsection " << Prefix << Lines.size()
-        << ",\"aw\",@progbits\n"
-           ".p2align 3\n"
-        << Name << ":\n.quad .Lohm.loc.file," << R.Path.size() << "\n.long "
-        << format_hex(Line, 10) << ',' << Column << "\n.popsection\n";
-      Lines.push_back(Line);
-      G->setName(Name);
-      G->setInitializer(nullptr);
-      G->setLinkage(GlobalValue::ExternalLinkage);
-      G->setDSOLocal(true);
-      G->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+    for (auto &[File, Group] : Files) {
+      const auto &First = Group.front().Record;
+      // Column-bearing records use a NUL-terminated name. Line-only records
+      // use an exact byte array; keep it out of mergeable string sections.
+      std::string Id = utostr(Lines.size());
+      if (First.HasColumn)
+        S << ".pushsection .rodata.str1.1.ohm.loc.file,\"aMS\",@progbits,1\n";
+      else
+        S << ".pushsection .rodata.ohm.loc." << Id << ",\"a\",@progbits\n";
+      S << ".Lohm.loc.file." << Id << ":\n.byte ";
+      StringRef Bytes =
+          cast<ConstantDataArray>(File->getInitializer())->getAsString();
+      interleaveComma(Bytes, S, [&](unsigned char C) { S << unsigned(C); });
+      S << "\n.popsection\n";
+
+      std::string Columns;
+      for (auto &[G, R] : Group) {
+        StringRef Tail = R.Tail->getAsString();
+        uint32_t Line = support::endian::read32le(Tail.data() + 8);
+        // The last four bytes are undef in line-only records.
+        uint32_t Column = 0;
+        if (R.HasColumn) {
+          Column = support::endian::read32le(Tail.data() + 12);
+          Columns.append(Tail.take_back(4));
+        }
+        auto Name = ".Lohm.loc." + utostr(Lines.size());
+        // A separate relocation-bearing read-only section permits linker GC.
+        S << ".pushsection " << Prefix << Lines.size()
+          << ",\"aw\",@progbits\n"
+             ".p2align 3\n"
+          << Name << ":\n.quad .Lohm.loc.file." << Id << "," << R.Path.size()
+          << "\n.long " << format_hex(Line, 10) << ',' << Column
+          << "\n.popsection\n";
+        Lines.push_back(Line);
+        G->setName(Name);
+        G->setInitializer(nullptr);
+        G->setLinkage(GlobalValue::ExternalLinkage);
+        G->setDSOLocal(true);
+        G->setUnnamedAddr(GlobalValue::UnnamedAddr::None);
+      }
+      const_cast<GlobalVariable *>(File)->removeDeadConstantUsers();
+      // The non-empty column stream distinguishes the two layouts. Bind the
+      // number of records even for groups without columns.
+      ExtendKey(Bytes);
+      ExtendKey(utostr(Group.size()));
+      ExtendKey(Columns);
     }
-    const_cast<GlobalVariable *>(File)->removeDeadConstantUsers();
-    ExtendKey("ohm-location-sections-v1");
-    ExtendKey(Bytes);
-    ExtendKey(Columns);
   }
 
   // Only called on authenticated cache bytes, after normal DWARF and
