@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "../../lib/CodeGen/OhmLocationSections.h"
 #include "../../lib/CodeGen/OhmTraitImports.h"
 #include "llvm/AsmParser/Parser.h"
 #include "llvm/IR/LLVMContext.h"
@@ -273,7 +274,8 @@ TEST(OhmTraitImports, RequiresUnambiguousDirectImport) {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(LLVM_NATIVE_TARGET)
 static bool emit(StringRef IR, Bytes &Object, bool DataSections = false,
-                 bool FunctionSections = false) {
+                 bool FunctionSections = false,
+                 function_ref<void(Module &)> Prepare = nullptr) {
   if (InitializeNativeTarget() || InitializeNativeTargetAsmPrinter())
     return false;
   LLVMContext C;
@@ -292,12 +294,95 @@ static bool emit(StringRef IR, Bytes &Object, bool DataSections = false,
   if (!TM)
     return false;
   M->setDataLayout(TM->createDataLayout());
+  if (Prepare)
+    Prepare(*M);
   raw_svector_ostream Stream(Object);
   legacy::PassManager PM;
   if (TM->addPassesToEmitFile(PM, Stream, nullptr, CodeGenFileType::ObjectFile))
     return false;
   PM.run(*M);
   return true;
+}
+
+static std::string locations(unsigned Line, unsigned Column) {
+  std::string IR =
+      "target triple = \"x86_64-unknown-linux-gnu\"\n"
+      "@file = private unnamed_addr constant [5 x i8] c\"a.rs\\00\", align 1\n"
+      "declare void @_Rcallee(ptr)\n";
+  raw_string_ostream OS(IR);
+  for (unsigned I = 0; I < 510; ++I)
+    OS << "declare void @other" << I << "()\n";
+  for (unsigned I = 0; I < 256; ++I) {
+    char Tail[16];
+    support::endian::write64le(Tail, 4);
+    support::endian::write32le(Tail + 8, Line + I);
+    support::endian::write32le(Tail + 12, Column);
+    OS << "@loc" << I
+       << " = private unnamed_addr constant <{ ptr, [16 x i8] }> "
+          "<{ ptr @file, [16 x i8] c\"";
+    for (unsigned char C : Tail)
+      OS << '\\' << hexdigit(C >> 4) << hexdigit(C & 15);
+    OS << "\" }>, align 8\n";
+  }
+  OS << "define void @caller() {\n";
+  for (unsigned I = 0; I < 256; ++I)
+    OS << "call void @_Rcallee(ptr @loc" << I << ")\n";
+  OS << "ret void\n}\n";
+  return IR;
+}
+
+TEST(OhmTraitImports, MovedLocationsMatchFreshELF) {
+  ASSERT_FALSE(InitializeNativeTargetAsmParser());
+  ohm::LocationSections Old, New, Changed;
+  Bytes A, B, C;
+  std::vector<std::string> KA, KB, KC;
+  auto build = [](StringRef Text, ohm::LocationSections &Locations,
+                  std::vector<std::string> &Key, Bytes &Object) {
+    return emit(Text, Object, false, false, [&](Module &M) {
+      Locations.prepare(M, CodeModel::Small,
+                        [&](StringRef Field) { Key.push_back(Field.str()); });
+      Key.emplace_back();
+      raw_string_ostream OS(Key.back());
+      M.print(OS, nullptr);
+      M.appendModuleInlineAsm(Locations.definitions());
+    });
+  };
+  ASSERT_TRUE(build(locations(1, 9), Old, KA, A));
+  ASSERT_TRUE(build(locations(260, 9), New, KB, B));
+  ASSERT_EQ(KA, KB);
+  ASSERT_NE(A, B);
+  std::string Cached(A.begin(), A.end());
+  ASSERT_TRUE(New.restore(Cached));
+  EXPECT_EQ(Cached, std::string(B.begin(), B.end()));
+
+  ASSERT_TRUE(build(locations(260, 10), Changed, KC, C));
+  EXPECT_NE(KB, KC);
+}
+
+TEST(OhmTraitImports, LeavesSharedPathsAndReservedSymbolsAlone) {
+  for (auto Extra : {"@other_use = global ptr @file\n",
+                     "@\"\\01.Lohm.loc.7\" = external global i8\n"}) {
+    LLVMContext C;
+    auto M = read(C, locations(1, 9) + Extra);
+    ASSERT_TRUE(M);
+    ohm::LocationSections L;
+    L.prepare(*M, CodeModel::Small, [](StringRef) { ADD_FAILURE(); });
+    EXPECT_TRUE(L.definitions().empty());
+    EXPECT_TRUE(M->getNamedGlobal("loc0")->hasInitializer());
+  }
+}
+
+TEST(OhmTraitImports, RespectsPerGlobalCodeModels) {
+  for (auto Name : {"file", "loc0"}) {
+    LLVMContext C;
+    auto M = read(C, locations(1, 9));
+    ASSERT_TRUE(M);
+    M->getNamedGlobal(Name)->setCodeModel(CodeModel::Large);
+    ohm::LocationSections L;
+    L.prepare(*M, CodeModel::Small, [](StringRef) { ADD_FAILURE(); });
+    EXPECT_TRUE(L.definitions().empty());
+    EXPECT_TRUE(M->getNamedGlobal("loc0")->hasInitializer());
+  }
 }
 
 static bool snapshot(StringRef IR, Bytes &Key, Bytes &Manifest) {

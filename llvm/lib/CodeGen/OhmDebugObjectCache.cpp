@@ -8,6 +8,7 @@
 
 #include "OhmDebugObjectCache.h"
 #include "OhmLeafObject.h"
+#include "OhmLocationSections.h"
 #include "OhmTraitImports.h"
 #include "llvm-c/Core.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -857,6 +858,19 @@ bool tryTraitObject(Module &M, TargetMachine &TM, const Invocation &I,
   Trait->TM = &TM;
   SmallVector<char, 0> Input;
   BLAKE3 H;
+  // Limit this to units with a register barrier: they cannot use the
+  // regular pre-optimization leaf lookup. Keep that path undisturbed.
+  ohm::LocationSections Locations;
+  if (HasBarrier)
+    Locations.prepare(M, TM.getCodeModel(),
+                      [&](StringRef Field) { frame(H, Field); });
+  // The signature writer rejects module assembly. Only the fixed-width line
+  // numbers are omitted from the key. Install definitions on every miss,
+  // including a declined signature.
+  auto Define = scope_exit([&] {
+    if (!Locations.definitions().empty())
+      M.appendModuleInlineAsm(Locations.definitions());
+  });
   frame(H, TraitMagic);
   frame(H, I.Namespace);
   frame(H, machineTarget(M, TM));
@@ -865,6 +879,10 @@ bool tryTraitObject(Module &M, TargetMachine &TM, const Invocation &I,
   // import roster for trait rebinding. A ticket suppresses rustc's optimized
   // DWARF lookup, so defer to it if neither hint suggests a donor.
   auto ShouldProbe = [&](StringRef Imports) {
+    // The old first-shape hint can predate this file group. There is no
+    // competing optimized probe once the module contains assembly.
+    if (!Locations.definitions().empty())
+      return true;
     BLAKE3 Slot;
     // Share this negative hint across rebuilds of loaded procedural macros.
     // The object key above still binds the full compiler namespace.
@@ -896,6 +914,13 @@ bool tryTraitObject(Module &M, TargetMachine &TM, const Invocation &I,
       splitTraitRecord(exactObjectPayload(Saved->getBuffer(), Key, TraitMagic),
                        ObjectBytes, Manifest)) {
     auto Install = [&](StringRef Result, StringRef State) {
+      std::string Copy;
+      if (!Locations.definitions().empty()) {
+        Copy = Result.str();
+        if (!Locations.restore(Copy))
+          return false;
+        Result = Copy;
+      }
       if (!I.imagesUnchanged() || !writeAtomic(Output, {Result}, 0666))
         return false;
       event(M.getModuleIdentifier(), State);
